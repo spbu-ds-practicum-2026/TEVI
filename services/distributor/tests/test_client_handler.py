@@ -312,6 +312,14 @@ def test_fastapi_lifespan_and_routes(monkeypatch, tmp_path):
                 health = await client.get("/health")
                 assert health.status_code == 200
                 assert health.json() == {"status": "ok"}
+                gossip = await client.post("/internal/gossip", json={
+                    "sender": "n1",
+                    "table": [{
+                        "node_id": "n1", "addr": "node:8080", "status": "alive",
+                        "incarnation": 1, "ready": True,
+                    }],
+                })
+                assert gossip.status_code == 200
                 for headers in headers_by_request:
                     response = await client.post("/v1/check", headers=headers, content=b"request")
                     assert response.status_code == 429

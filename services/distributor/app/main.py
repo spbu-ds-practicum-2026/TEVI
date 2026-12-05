@@ -17,17 +17,17 @@ from .services.upstream_client import UpstreamClient
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     config = Config.from_env()
+    registry = NodeRegistry()
+    liveness_view = LivenessView(config)
     app.state.config = config
-    app.state.liveness_view = LivenessView(config)
-    app.state.node_registry = NodeRegistry()
-    app.state.gossip_receiver = GossipReceiver(
-        config, app.state.node_registry, app.state.liveness_view
-    )
+    app.state.node_registry = registry
+    app.state.liveness_view = liveness_view
+    app.state.gossip_receiver = GossipReceiver(config, registry, liveness_view)
     app.state.balancer = RoundRobinBalancer()
     async with httpx.AsyncClient() as http_client:
         app.state.upstream_client = UpstreamClient(http_client, config.t_req)
         app.state.client_handler = ClientHandler(
-            config, app.state.liveness_view, app.state.balancer, app.state.upstream_client
+            config, liveness_view, app.state.balancer, app.state.upstream_client
         )
         yield
 

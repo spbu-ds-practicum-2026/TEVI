@@ -16,7 +16,7 @@ from app.services.upstream_client import UpstreamClient
 def open_client(monkeypatch, tmp_path):
     config_path = tmp_path / "cluster.json"
     config_path.write_text(
-        '{"n0":2,"nodes":{"n1":"http://node1","n2":"http://node2"},"t_req":2,"R_max":0}',
+        '{"n0":2,"nodes":{"n1":"http://node1","n2":"http://node2"},"t_req":2,"R_max":1}',
         encoding="utf-8",
     )
     monkeypatch.setenv("CONFIG_PATH", str(config_path))
@@ -166,27 +166,39 @@ def test_rejected_gossip_preserves_table_until_next_valid_request(open_client, c
     assert clock.call_count == 2
 
 
-def test_gossip_from_two_senders_is_stored_independently(open_client, clock):
-    first = gossip_message("n1", incarnation=1)
-    second = gossip_message("n2", incarnation=2)
+def test_gossip_from_two_senders_is_stored_independently(open_client, clock, monkeypatch):
+    first = gossip_message("n1", incarnation=2)
+    second = gossip_message("n2", incarnation=1)
+    second["table"][1].update(incarnation=3, status="dead", ready=False)
     clock.side_effect = [10.25, 12.5]
 
     async def check():
         async with open_client() as client:
-            assert (await client.post("/internal/gossip", json=first)).status_code == 200
-            assert (await client.post("/internal/gossip", json=second)).status_code == 200
             registry = app.state.node_registry
+            latest = Mock(wraps=registry.latest)
+            all_fresh = Mock(wraps=registry.all_fresh)
+            with monkeypatch.context() as patch:
+                patch.setattr(registry, "latest", latest)
+                patch.setattr(registry, "all_fresh", all_fresh)
+                assert (await client.post("/internal/gossip", json=first)).status_code == 200
+                assert (await client.post("/internal/gossip", json=second)).status_code == 200
+            latest.assert_not_called()
+            all_fresh.assert_not_called()
             assert registry.latest("n1") == (GossipRequest.model_validate(first).table, 10.25)
             assert registry.latest("n2") == (GossipRequest.model_validate(second).table, 12.5)
+            aggregate = app.state.liveness_view.get_table()
+            assert (aggregate["n1"].incarnation, aggregate["n1"].status) == (2, "alive")
+            assert (aggregate["n2"].incarnation, aggregate["n2"].status) == (3, "dead")
 
     asyncio.run(check())
 
 
-def test_health_and_check_work_before_first_gossip(open_client, monkeypatch):
+def test_health_and_check_follow_gossip_state(open_client, monkeypatch):
     upstream_check = AsyncMock(
         return_value=httpx.Response(200, content=b"ok", headers={"Content-Type": "text/plain"})
     )
     monkeypatch.setattr(UpstreamClient, "check", upstream_check)
+    headers = {"X-User-Id": "demo-user"}
 
     async def check():
         async with open_client() as client:
@@ -194,13 +206,63 @@ def test_health_and_check_work_before_first_gossip(open_client, monkeypatch):
             assert health.status_code == 200
             assert health.json() == {"status": "ok"}
 
-            response = await client.post(
-                "/v1/check", headers={"X-User-Id": "demo-user"}, content=b"payload"
-            )
+            response = await client.post("/v1/check", headers=headers, content=b"payload")
+            assert response.status_code == 503
+            upstream_check.assert_not_awaited()
+
+            first = gossip_message("n1", incarnation=1)
+            first["table"][1]["ready"] = False
+            assert (await client.post("/internal/gossip", json=first)).status_code == 200
+            response = await client.post("/v1/check", headers=headers, content=b"payload")
             assert response.status_code == 200
             assert response.content == b"ok"
+            assert response.headers["Content-Type"] == "text/plain"
+            assert upstream_check.await_args.kwargs["node_addr"] == "http://node1"
+
+            second = gossip_message("n2", incarnation=1)
+            assert (await client.post("/internal/gossip", json=second)).status_code == 200
+            for expected_address in ["http://node2", "http://node1"]:
+                assert (await client.post("/v1/check", headers=headers)).status_code == 200
+                assert upstream_check.await_args.kwargs["node_addr"] == expected_address
+
+            second["table"][0]["status"] = "dead"
+            assert (await client.post("/internal/gossip", json=second)).status_code == 200
+            assert (await client.post("/v1/check", headers=headers)).status_code == 200
+            assert upstream_check.await_args.kwargs["node_addr"] == "http://node2"
+
+            second["table"][1]["status"] = "suspect"
+            assert (await client.post("/internal/gossip", json=second)).status_code == 200
+            assert (await client.post("/v1/check", headers=headers)).status_code == 503
 
     asyncio.run(check())
-    upstream_check.assert_awaited_once_with(
-        node_addr="http://node1", user_id="demo-user", request_id="1", body=b"payload"
-    )
+    assert upstream_check.await_count == 4
+    assert upstream_check.await_args_list[0].kwargs == {
+        "node_addr": "http://node1", "user_id": "demo-user", "request_id": "2", "body": b"payload",
+    }
+
+
+def test_retry_routes_to_node_made_ready_by_gossip_during_request(open_client, monkeypatch):
+    async def check():
+        async with open_client() as client:
+            first = gossip_message("n1", incarnation=1)
+            first["table"][1]["ready"] = False
+            assert (await client.post("/internal/gossip", json=first)).status_code == 200
+
+            async def respond(*, node_addr, **kwargs):
+                if node_addr == "http://node1":
+                    second = gossip_message("n2", incarnation=1)
+                    second["table"][0]["status"] = "dead"
+                    assert (await client.post("/internal/gossip", json=second)).status_code == 200
+                    return httpx.Response(503)
+                return httpx.Response(200)
+
+            upstream = AsyncMock(side_effect=respond)
+            monkeypatch.setattr(UpstreamClient, "check", upstream)
+            response = await client.post("/v1/check", headers={"X-User-Id": "demo-user"})
+
+            assert response.status_code == 200
+            assert [call.kwargs["node_addr"] for call in upstream.await_args_list] == [
+                "http://node1", "http://node2",
+            ]
+
+    asyncio.run(check())

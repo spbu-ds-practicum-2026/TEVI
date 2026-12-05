@@ -6,7 +6,9 @@ import pytest
 
 from app.config import Config
 from app.main import app
+from app.models.gossip import GossipRequest, NodeEntry
 from app.services.liveness_view import LivenessView
+from app.services.node_registry import NodeRegistry
 from app.services.round_robin_balancer import RoundRobinBalancer
 
 
@@ -151,7 +153,18 @@ def test_lifespan_initializes_components(monkeypatch, config_path, config_data):
         async with app.router.lifespan_context(app):
             assert app.state.config.model_dump(by_alias=True) == config_data
             assert isinstance(app.state.liveness_view, LivenessView)
+            assert isinstance(app.state.node_registry, NodeRegistry)
             assert isinstance(app.state.balancer, RoundRobinBalancer)
+            assert app.state.liveness_view.get_table() == {}
+            assert app.state.liveness_view.live_nodes() == []
+
+            gossip = GossipRequest(sender="n1", table=[NodeEntry(
+                node_id="n1", addr="node1:8080", status="alive", incarnation=1, ready=True,
+            )])
+            app.state.gossip_receiver.handle(gossip)
+
+            saved_table, _ = app.state.node_registry.latest("n1")
+            assert saved_table == gossip.table
             nodes = app.state.liveness_view.live_nodes()
             assert nodes == list(config_data["nodes"])
             assert app.state.balancer.pick("alice", nodes) == "n1"

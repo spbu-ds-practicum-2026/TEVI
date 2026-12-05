@@ -31,6 +31,7 @@ class GossipReceiver:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         self._registry.put(request.sender, request.table, time.monotonic())
+        self._liveness_view.update(request.table)
         return GossipResponse(
             table=[],
             is_in_active=self._liveness_view.is_in_active(request.sender),

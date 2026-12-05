@@ -78,10 +78,20 @@ def test_handle_stores_new_table_before_querying_liveness_for_n1(components, mon
     second = make_gossip_request("n2", "n1", incarnation=1, sender="n1")
     receiver.handle(first)
     clock.return_value = 12.5
+    original_update = liveness_view.update
+
+    def update(table):
+        assert registry.latest("n1") == (second.table, 12.5)
+        original_update(table)
+
+    update_view = Mock(side_effect=update)
+    monkeypatch.setattr(liveness_view, "update", update_view)
 
     def check_registry(node_id):
         assert node_id == "n1"
         assert registry.latest(node_id) == (second.table, 12.5)
+        update_view.assert_called_once_with(second.table)
+        assert liveness_view.get_table()["n1"].incarnation == 1
         return True
 
     active = Mock(side_effect=check_registry)
@@ -125,8 +135,10 @@ def test_invalid_context_logs_error_and_keeps_registry_intact(
     clock.reset_mock()
     active = Mock()
     continuous = Mock()
+    update = Mock()
     monkeypatch.setattr(liveness_view, "is_in_active", active)
     monkeypatch.setattr(liveness_view, "continuously_live", continuous)
+    monkeypatch.setattr(liveness_view, "update", update)
 
     with pytest.raises(HTTPException) as error:
         receiver.handle(make_gossip_request("n2", "n9"))
@@ -141,6 +153,7 @@ def test_invalid_context_logs_error_and_keeps_registry_intact(
     ]
     assert registry.latest("n2") == previous
     clock.assert_not_called()
+    update.assert_not_called()
     active.assert_not_called()
     continuous.assert_not_called()
 
