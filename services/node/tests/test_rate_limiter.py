@@ -1,14 +1,14 @@
-from app.services.rate_limiter.rate_limiter import RateLimiter
+from collections import defaultdict, deque
+
+from app.services.membership.membership_table import MembershipView, Status
 from app.services.rate_limiter.quota_calculator import QuotaCalculator
+from app.services.rate_limiter.rate_limiter import RateLimiter
 from app.services.rate_limiter.window_store import WindowStore
 
-from collections import defaultdict
 
-import pytest
-
-def test_limiter():
+def test_limiter(make_quota_calculator):
     store = WindowStore(10, 10, defaultdict()) 
-    quota_calculator = QuotaCalculator(9, 3)
+    quota_calculator = make_quota_calculator(9, 3)
     now_ns = 0
     limiter = RateLimiter(store, quota_calculator, clock_ns = lambda: now_ns)
 
@@ -21,3 +21,45 @@ def test_limiter():
 
     now_ns = 11
     assert limiter.allow("A").admitted_at_ns == 11
+
+
+def test_users_keep_separate_usage_when_quota_grows():
+    now_ns = 13
+    members = (
+        MembershipView("n1", Status.ALIVE, None),
+        MembershipView("n2", Status.DEAD, 0),
+    )
+    calculator = QuotaCalculator(2, 2, membership_reader=lambda: members, hold_ns=13)
+    store = WindowStore(10, 10, defaultdict(deque))
+    limiter = RateLimiter(store, calculator, clock_ns=lambda: now_ns)
+
+    assert limiter.allow("alice").allowed
+    assert not limiter.allow("alice").allowed
+    assert limiter.allow("bob").allowed
+
+    now_ns = 14
+    assert limiter.allow("alice").allowed
+    assert not limiter.allow("alice").allowed
+    assert limiter.allow("bob").allowed
+    assert not limiter.allow("bob").allowed
+
+
+def test_quota_reduction_preserves_window_boundary():
+    now_ns = 14
+    local = MembershipView("n1", Status.ALIVE, None)
+    peer = MembershipView("n2", Status.DEAD, 0)
+    calculator = QuotaCalculator(2, 2, membership_reader=lambda: (local, peer), hold_ns=13)
+    store = WindowStore(10, 10, defaultdict(deque))
+    limiter = RateLimiter(store, calculator, clock_ns=lambda: now_ns)
+
+    assert limiter.allow("alice").allowed
+    assert limiter.allow("alice").allowed
+
+    now_ns = 24
+    peer = MembershipView("n2", Status.ALIVE, None)
+    denied = limiter.allow("alice")
+    assert (denied.allowed, denied.n, denied.q, denied.admitted_at_ns) == (False, 2, 1, None)
+
+    now_ns = 25
+    admitted = limiter.allow("alice")
+    assert (admitted.allowed, admitted.n, admitted.q, admitted.admitted_at_ns) == (True, 2, 1, 25)
