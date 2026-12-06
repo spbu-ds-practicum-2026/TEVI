@@ -191,7 +191,10 @@ class GossipService:
         raise NotImplementedError("reprobe появится вместе с detector.py (этап 2)")
 
     async def push_self(self) -> None:
-        """TODO(этап 2) немедленная рассылка своей записи после опровержения,
-        чтобы не ждать ближайшего раунда g зовётся из detector.refute
-        """
-        raise NotImplementedError("push_self появится вместе с detector.py (этап 2)")
+        snapshot = self._snapshot()
+        tasks = [self._send_to_node(nid, snapshot)
+                 for nid in self._table.alive_ids() if nid in self._nodes]
+        if self._distributor:
+            tasks.append(self._send_to_distributor(snapshot))
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
