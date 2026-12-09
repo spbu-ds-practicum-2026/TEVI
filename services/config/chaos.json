@@ -1,0 +1,4 @@
+{
+    "failure_timeout_s": 30,
+    "recovery_timeout_s": 30
+}
