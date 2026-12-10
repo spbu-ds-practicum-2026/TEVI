@@ -3,15 +3,31 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, Request, Response
+from pydantic import BaseModel
 
 from .clients.client_handler import ClientHandler
 from .clients.gossip_receiver import GossipReceiver
 from .config import Config
-from .models.gossip import GossipRequest, GossipResponse
+from .models.gossip import GossipRequest, GossipResponse, NodeStatus
+from .services.active_group_arbiter import ActiveGroupArbiter
 from .services.liveness_view import LivenessView
 from .services.node_registry import NodeRegistry
 from .services.round_robin_balancer import RoundRobinBalancer
+from .services.routing_view import RoutingView
 from .services.upstream_client import UpstreamClient
+
+
+class MemberState(BaseModel):
+    status: NodeStatus
+    incarnation: int
+    ready: bool
+
+
+class DistributorState(BaseModel):
+    table: dict[str, MemberState]
+    active_group: list[str]
+    quarantined_ids: list[str]
+    routable_ids: list[str]
 
 
 @asynccontextmanager
@@ -19,15 +35,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     config = Config.from_env()
     registry = NodeRegistry()
     liveness_view = LivenessView(config)
+    routing_view = RoutingView(liveness_view)
     app.state.config = config
     app.state.node_registry = registry
     app.state.liveness_view = liveness_view
+    app.state.active_group_arbiter = ActiveGroupArbiter(config)
+    app.state.routing_view = routing_view
     app.state.gossip_receiver = GossipReceiver(config, registry, liveness_view)
     app.state.balancer = RoundRobinBalancer()
     async with httpx.AsyncClient() as http_client:
         app.state.upstream_client = UpstreamClient(http_client, config.t_req)
         app.state.client_handler = ClientHandler(
-            config, liveness_view, app.state.balancer, app.state.upstream_client
+            config, routing_view, app.state.balancer, app.state.upstream_client
         )
         yield
 
@@ -43,6 +62,23 @@ async def health() -> dict[str, str]:
 @app.post("/v1/check")
 async def check(request: Request) -> Response:
     return await request.app.state.client_handler.handle(request)
+
+
+@app.get("/internal/state")
+async def internal_state(request: Request) -> DistributorState:
+    state = request.app.state
+    table = state.liveness_view.get_table()
+    return DistributorState(
+        table={
+            node_id: MemberState(
+                status=entry.status, incarnation=entry.incarnation, ready=entry.ready
+            )
+            for node_id, entry in table.items()
+        },
+        active_group=state.active_group_arbiter.get_active_group(),
+        quarantined_ids=state.routing_view.get_quarantined_ids(),
+        routable_ids=state.routing_view.get_routable_ids(),
+    )
 
 
 @app.post("/internal/gossip")

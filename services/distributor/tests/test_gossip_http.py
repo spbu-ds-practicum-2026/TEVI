@@ -16,7 +16,7 @@ from app.services.upstream_client import UpstreamClient
 def open_client(monkeypatch, tmp_path):
     config_path = tmp_path / "cluster.json"
     config_path.write_text(
-        '{"n0":2,"nodes":{"n1":"http://node1","n2":"http://node2"},"t_req":2,"R_max":1}',
+        '{"n0":2,"nodes":{"n2":"http://node2","n1":"http://node1"},"t_req":2,"R_max":1}',
         encoding="utf-8",
     )
     monkeypatch.setenv("CONFIG_PATH", str(config_path))
@@ -193,6 +193,68 @@ def test_gossip_from_two_senders_is_stored_independently(open_client, clock, mon
     asyncio.run(check())
 
 
+def test_internal_state_before_gossip(open_client):
+    async def check():
+        async with open_client() as client:
+            response = await client.get("/internal/state")
+
+            assert response.status_code == 200
+            assert response.json() == {
+                "table": {},
+                "active_group": ["n1", "n2"],
+                "quarantined_ids": [],
+                "routable_ids": [],
+            }
+
+    asyncio.run(check())
+
+
+def test_internal_state_repeated_reads_use_shared_routing_view(open_client, monkeypatch):
+    async def check():
+        async with open_client() as client:
+            message = gossip_message(node_ids=("n2", "n1"), incarnation=7)
+            assert (await client.post("/internal/gossip", json=message)).status_code == 200
+
+            liveness = app.state.liveness_view
+            registry = app.state.node_registry
+            saved_table, received_at = registry.latest("n1")
+            original_table = liveness.get_table()
+
+            get_routable_ids = Mock(wraps=app.state.routing_view.get_routable_ids)
+            monkeypatch.setattr(app.state.routing_view, "get_routable_ids", get_routable_ids)
+            balancer_pick = Mock(wraps=app.state.balancer.pick)
+            monkeypatch.setattr(app.state.balancer, "pick", balancer_pick)
+            upstream = AsyncMock(return_value=httpx.Response(200))
+            monkeypatch.setattr(UpstreamClient, "check", upstream)
+
+            expected = {
+                "table": {
+                    node_id: {"status": "alive", "incarnation": 7, "ready": True}
+                    for node_id in ("n1", "n2")
+                },
+                "active_group": ["n1", "n2"],
+                "quarantined_ids": [],
+                "routable_ids": ["n1", "n2"],
+            }
+            for _ in range(2):
+                response = await client.get("/internal/state")
+                assert response.status_code == 200
+                assert response.json() == expected
+
+            assert liveness.get_table() == original_table
+            assert registry.latest("n1") == (saved_table, received_at)
+            assert registry.latest("n2") is None
+            balancer_pick.assert_not_called()
+            upstream.assert_not_awaited()
+            assert get_routable_ids.call_count == 2
+
+            assert (await client.post("/v1/check", headers={"X-User-Id": "demo"})).status_code == 200
+            assert get_routable_ids.call_count == 3
+            balancer_pick.assert_called_once_with("demo", expected["routable_ids"])
+
+    asyncio.run(check())
+
+
 def test_health_and_check_follow_gossip_state(open_client, monkeypatch):
     upstream_check = AsyncMock(
         return_value=httpx.Response(200, content=b"ok", headers={"Content-Type": "text/plain"})
@@ -213,6 +275,15 @@ def test_health_and_check_follow_gossip_state(open_client, monkeypatch):
             first = gossip_message("n1", incarnation=1)
             first["table"][1]["ready"] = False
             assert (await client.post("/internal/gossip", json=first)).status_code == 200
+            assert (await client.get("/internal/state")).json() == {
+                "table": {
+                    "n1": {"status": "alive", "incarnation": 1, "ready": True},
+                    "n2": {"status": "alive", "incarnation": 1, "ready": False},
+                },
+                "active_group": ["n1", "n2"],
+                "quarantined_ids": [],
+                "routable_ids": ["n1"],
+            }
             response = await client.post("/v1/check", headers=headers, content=b"payload")
             assert response.status_code == 200
             assert response.content == b"ok"
@@ -232,6 +303,15 @@ def test_health_and_check_follow_gossip_state(open_client, monkeypatch):
 
             second["table"][1]["status"] = "suspect"
             assert (await client.post("/internal/gossip", json=second)).status_code == 200
+            assert (await client.get("/internal/state")).json() == {
+                "table": {
+                    "n1": {"status": "dead", "incarnation": 1, "ready": True},
+                    "n2": {"status": "suspect", "incarnation": 1, "ready": True},
+                },
+                "active_group": ["n1", "n2"],
+                "quarantined_ids": [],
+                "routable_ids": [],
+            }
             assert (await client.post("/v1/check", headers=headers)).status_code == 503
 
     asyncio.run(check())

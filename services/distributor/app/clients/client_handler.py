@@ -3,8 +3,8 @@ from itertools import count
 from fastapi import Request, Response
 
 from ..config import Config
-from ..services.liveness_view import LivenessView
 from ..services.round_robin_balancer import RoundRobinBalancer
+from ..services.routing_view import RoutingView
 from ..services.upstream_client import UpstreamClient
 from ..services.upstream_errors import UpstreamConnectionError, UpstreamError, UpstreamTimeoutError
 
@@ -13,12 +13,12 @@ class ClientHandler:
     def __init__(
         self,
         config: Config,
-        liveness_view: LivenessView,
+        routing_view: RoutingView,
         balancer: RoundRobinBalancer,
         upstream_client: UpstreamClient,
     ) -> None:
         self._config = config
-        self._liveness_view = liveness_view
+        self._routing_view = routing_view
         self._balancer = balancer
         self._upstream_client = upstream_client
         self._request_ids = count(1)
@@ -38,7 +38,7 @@ class ClientHandler:
         attempted_nodes: set[str] = set()
         for _ in range(self._config.r_max + 1):
             candidates = [
-                node_id for node_id in self._liveness_view.live_nodes()
+                node_id for node_id in self._routing_view.get_routable_ids()
                 if node_id not in attempted_nodes
             ]
             node_id = self._balancer.pick(user_id, candidates)
