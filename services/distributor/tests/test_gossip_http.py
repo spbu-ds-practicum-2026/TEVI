@@ -282,7 +282,7 @@ def test_health_and_check_follow_gossip_state(open_client, monkeypatch):
                 },
                 "active_group": ["n1", "n2"],
                 "quarantined_ids": [],
-                "routable_ids": ["n1"],
+                "routable_ids": ["n1", "n2"],
             }
             response = await client.post("/v1/check", headers=headers, content=b"payload")
             assert response.status_code == 200
@@ -292,6 +292,8 @@ def test_health_and_check_follow_gossip_state(open_client, monkeypatch):
 
             second = gossip_message("n2", incarnation=1)
             assert (await client.post("/internal/gossip", json=second)).status_code == 200
+            state = (await client.get("/internal/state")).json()
+            assert state["table"]["n2"]["ready"] is False
             for expected_address in ["http://node2", "http://node1"]:
                 assert (await client.post("/v1/check", headers=headers)).status_code == 200
                 assert upstream_check.await_args.kwargs["node_addr"] == expected_address
@@ -321,17 +323,18 @@ def test_health_and_check_follow_gossip_state(open_client, monkeypatch):
     }
 
 
-def test_retry_routes_to_node_made_ready_by_gossip_during_request(open_client, monkeypatch):
+def test_retry_routes_to_node_made_alive_by_gossip_during_request(open_client, monkeypatch):
     async def check():
         async with open_client() as client:
             first = gossip_message("n1", incarnation=1)
-            first["table"][1]["ready"] = False
+            first["table"][1].update(status="suspect", incarnation=0, ready=False)
             assert (await client.post("/internal/gossip", json=first)).status_code == 200
 
             async def respond(*, node_addr, **kwargs):
                 if node_addr == "http://node1":
                     second = gossip_message("n2", incarnation=1)
                     second["table"][0]["status"] = "dead"
+                    second["table"][1]["ready"] = False
                     assert (await client.post("/internal/gossip", json=second)).status_code == 200
                     return httpx.Response(503)
                 return httpx.Response(200)

@@ -31,9 +31,9 @@ def test_initial_view_is_empty(config):
     assert view.live_nodes() == []
 
 
-def test_live_nodes_returns_all_configured_nodes_after_ready_gossip(config):
+def test_live_nodes_includes_alive_nodes_with_both_ready_values(config):
     view = LivenessView(config)
-    view.update([entry("n2"), entry("n1")])
+    view.update([entry("n2", ready=False), entry("n1", ready=True)])
 
     assert set(view.get_table()) == set(config.nodes)
     assert view.live_nodes() == ["n1", "n2"]
@@ -47,13 +47,10 @@ def test_live_nodes_returns_all_configured_nodes_after_ready_gossip(config):
         ((5, "alive", True), (6, "dead", False), (6, "dead", False)),
         ((5, "suspect", True), (5, "dead", False), (5, "dead", False)),
         ((5, "alive", True), (5, "suspect", False), (5, "suspect", False)),
-        ((5, "alive", False), (5, "alive", True), (5, "alive", True)),
-        ((5, "dead", True), (5, "dead", False), (5, "dead", True)),
         ((5, "dead", True), (6, "alive", False), (6, "alive", False)),
-        ((5, "alive", False), (5, "alive", False), (5, "alive", False)),
     ],
 )
-def test_updates_merge_by_incarnation_status_and_readiness(config, first, second, expected):
+def test_updates_merge_by_incarnation_and_status(config, first, second, expected):
     for pair in [(first, second), (second, first)]:
         view = LivenessView(config)
         for observation in pair:
@@ -63,10 +60,22 @@ def test_updates_merge_by_incarnation_status_and_readiness(config, first, second
         assert (result.incarnation, result.status, result.ready) == expected
 
 
+@pytest.mark.parametrize("status", ["alive", "suspect", "dead"])
+@pytest.mark.parametrize("original_ready", [False, True])
+def test_equal_incarnation_and_status_keep_existing_ready(config, status, original_ready):
+    view = LivenessView(config)
+    view.update([entry("n1", 5, status, original_ready), entry("n2")])
+    original = view.get_table()
+
+    view.update([entry("n1", 5, status, not original_ready), entry("n2")])
+
+    assert view.get_table() == original
+
+
 def test_merge_is_independent_of_order_grouping_and_duplicates(config):
     tables = [
-        [entry("n1", 1, "dead"), entry("n2", 4, "alive", False)],
-        [entry("n1", 2, "alive", False), entry("n2", 3, "dead")],
+        [entry("n1", 1, "dead"), entry("n2", 4, "alive")],
+        [entry("n1", 2, "alive"), entry("n2", 3, "dead")],
         [entry("n1", 2, "alive"), entry("n2", 4, "alive")],
     ]
     expected = {
@@ -133,27 +142,14 @@ def test_configured_addresses_and_defensive_copies(config):
     assert view.get_table()["n2"].addr == config.nodes["n2"]
 
 
-@pytest.mark.parametrize(("status", "ready"), [("alive", False), ("suspect", True), ("dead", True)])
-def test_live_nodes_excludes_ineligible_nodes(config, status, ready):
+@pytest.mark.parametrize("status", ["suspect", "dead"])
+@pytest.mark.parametrize("ready", [False, True])
+def test_live_nodes_excludes_non_alive_nodes(config, status, ready):
     view = LivenessView(config)
-    view.update([entry("n1", status=status, ready=ready), entry("n2", ready=False)])
+    view.update([entry("n1", status=status, ready=ready), entry("n2", status=status)])
 
     assert view.live_nodes() == []
 
-    view.update([entry("n2"), entry("n1", status=status, ready=ready)])
+    view.update([entry("n1", status=status, ready=ready), entry("n2", 1, ready=False)])
 
     assert view.live_nodes() == ["n2"]
-
-
-def test_is_in_active_returns_true_for_every_configured_node(config):
-    view = LivenessView(config)
-
-    for node_id in config.nodes:
-        assert view.is_in_active(node_id) is True
-
-
-def test_continuously_live_returns_true_for_every_configured_node(config):
-    view = LivenessView(config)
-
-    for node_id in config.nodes:
-        assert view.continuously_live(node_id) is True

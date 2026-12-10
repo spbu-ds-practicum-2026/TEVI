@@ -72,7 +72,7 @@ def test_handle_replaces_table_and_receipt_time(components):
     assert registry.latest("n2") == (second.table, 12.5)
 
 
-def test_handle_stores_new_table_before_querying_liveness_for_n1(components, monkeypatch):
+def test_handle_stores_new_table_before_updating_liveness(components, monkeypatch):
     receiver, registry, liveness_view, clock = components
     first = make_gossip_request("n1", "n2", sender="n1")
     second = make_gossip_request("n2", "n1", incarnation=1, sender="n1")
@@ -87,41 +87,22 @@ def test_handle_stores_new_table_before_querying_liveness_for_n1(components, mon
     update_view = Mock(side_effect=update)
     monkeypatch.setattr(liveness_view, "update", update_view)
 
-    def check_registry(node_id):
-        assert node_id == "n1"
-        assert registry.latest(node_id) == (second.table, 12.5)
-        update_view.assert_called_once_with(second.table)
-        assert liveness_view.get_table()["n1"].incarnation == 1
-        return True
-
-    active = Mock(side_effect=check_registry)
-    continuous = Mock(side_effect=check_registry)
-    monkeypatch.setattr(liveness_view, "is_in_active", active)
-    monkeypatch.setattr(liveness_view, "continuously_live", continuous)
-
     receiver.handle(second)
 
-    active.assert_called_once_with("n1")
-    continuous.assert_called_once_with("n1")
+    update_view.assert_called_once_with(second.table)
+    assert liveness_view.get_table()["n1"].incarnation == 1
     assert registry.latest("n2") is None
 
 
-@pytest.mark.parametrize("is_in_active", [False, True])
-@pytest.mark.parametrize("continuously_live", [False, True])
-def test_handle_returns_liveness_flags(components, monkeypatch, is_in_active, continuously_live):
-    receiver, _, liveness_view, _ = components
-    active = Mock(return_value=is_in_active)
-    continuous = Mock(return_value=continuously_live)
-    monkeypatch.setattr(liveness_view, "is_in_active", active)
-    monkeypatch.setattr(liveness_view, "continuously_live", continuous)
+@pytest.mark.parametrize("status", list(NodeStatus))
+def test_handle_returns_fixed_compatibility_hints(components, status):
+    receiver, _, _, _ = components
+    request = make_gossip_request("n1", "n2")
+    request.table[1] = request.table[1].model_copy(update={"status": status, "ready": False})
 
-    response = receiver.handle(make_gossip_request("n1", "n2"))
+    response = receiver.handle(request)
 
-    active.assert_called_once_with("n2")
-    continuous.assert_called_once_with("n2")
-    assert response == GossipResponse(
-        table=[], is_in_active=is_in_active, continuously_live=continuously_live
-    )
+    assert response == GossipResponse(table=[], is_in_active=True, continuously_live=True)
 
 
 @pytest.mark.parametrize("has_previous_table", [False, True], ids=["empty-registry", "with-table"])
@@ -133,11 +114,7 @@ def test_invalid_context_logs_error_and_keeps_registry_intact(
         receiver.handle(make_gossip_request("n1", "n2"))
     previous = registry.latest("n2")
     clock.reset_mock()
-    active = Mock()
-    continuous = Mock()
     update = Mock()
-    monkeypatch.setattr(liveness_view, "is_in_active", active)
-    monkeypatch.setattr(liveness_view, "continuously_live", continuous)
     monkeypatch.setattr(liveness_view, "update", update)
 
     with pytest.raises(HTTPException) as error:
@@ -154,14 +131,12 @@ def test_invalid_context_logs_error_and_keeps_registry_intact(
     assert registry.latest("n2") == previous
     clock.assert_not_called()
     update.assert_not_called()
-    active.assert_not_called()
-    continuous.assert_not_called()
 
 
 def test_value_error_from_liveness_is_not_translated(components, monkeypatch):
     receiver, _, liveness_view, _ = components
     error = ValueError("liveness error")
-    monkeypatch.setattr(liveness_view, "is_in_active", Mock(side_effect=error))
+    monkeypatch.setattr(liveness_view, "update", Mock(side_effect=error))
 
     with pytest.raises(ValueError) as caught:
         receiver.handle(make_gossip_request("n1", "n2"))

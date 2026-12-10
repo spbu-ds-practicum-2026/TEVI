@@ -28,8 +28,6 @@ class LivenessView:
             current_rank = (current.incarnation, _STATUS_RANK[current.status])
             if incoming_rank > current_rank:
                 merged[node_id] = entry.model_copy(update={"addr": address})
-            elif incoming_rank == current_rank and entry.ready and not current.ready:
-                merged[node_id] = current.model_copy(update={"ready": True})
 
         self._table = merged
 
@@ -39,13 +37,5 @@ class LivenessView:
     def live_nodes(self) -> list[str]:
         return sorted(
             node_id for node_id, entry in self._table.items()
-            if entry.status == NodeStatus.ALIVE and entry.ready is True
+            if entry.status == NodeStatus.ALIVE
         )
-
-    def is_in_active(self, node_id: str) -> bool:
-        """Temporarily treat every node as part of the active group."""
-        return True
-
-    def continuously_live(self, node_id: str) -> bool:
-        """Temporarily treat every node as continuously live."""
-        return True
