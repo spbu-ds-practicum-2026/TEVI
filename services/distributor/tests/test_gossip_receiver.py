@@ -11,18 +11,21 @@ from app.config import Config
 from app.models.gossip import GossipRequest, GossipResponse, NodeEntry, NodeStatus
 from app.services.liveness_view import LivenessView
 from app.services.node_registry import NodeRegistry
+from app.services.routing_view import RoutingView
 
 
 @pytest.fixture
 def components(monkeypatch):
     config = Config(
-        n0=2, nodes={"n1": "http://node1", "n2": "http://node2"}, t_req=2, r_max=0
+        n0=2, nodes={"n1": "http://node1", "n2": "http://node2"}, t_req=2, r_max=0, t=10, t_grace=3
     )
     registry = NodeRegistry()
     liveness_view = LivenessView(config)
     clock = Mock(return_value=10.25)
     monkeypatch.setattr(gossip_receiver, "time", SimpleNamespace(monotonic=clock))
-    return GossipReceiver(config, registry, liveness_view), registry, liveness_view, clock
+    routing_view = Mock(spec=RoutingView)
+    receiver = GossipReceiver(config, registry, liveness_view, routing_view)
+    return receiver, registry, liveness_view, clock, routing_view
 
 
 def make_gossip_request(
@@ -44,7 +47,7 @@ def make_gossip_request(
 
 
 def test_handle_stores_table_and_receipt_time_under_sender(components, caplog):
-    receiver, registry, _, clock = components
+    receiver, registry, _, clock, _ = components
     request = make_gossip_request("n1", "n2")
 
     with caplog.at_level(logging.DEBUG, logger=gossip_receiver.__name__):
@@ -61,7 +64,7 @@ def test_handle_stores_table_and_receipt_time_under_sender(components, caplog):
 
 
 def test_handle_replaces_table_and_receipt_time(components):
-    receiver, registry, _, clock = components
+    receiver, registry, _, clock, _ = components
     first = make_gossip_request("n1", "n2")
     second = make_gossip_request("n2", "n1", incarnation=1)
     clock.side_effect = [10.25, 12.5]
@@ -73,7 +76,7 @@ def test_handle_replaces_table_and_receipt_time(components):
 
 
 def test_handle_stores_new_table_before_updating_liveness(components, monkeypatch):
-    receiver, registry, liveness_view, clock = components
+    receiver, registry, liveness_view, clock, routing_view = components
     first = make_gossip_request("n1", "n2", sender="n1")
     second = make_gossip_request("n2", "n1", incarnation=1, sender="n1")
     receiver.handle(first)
@@ -87,8 +90,15 @@ def test_handle_stores_new_table_before_updating_liveness(components, monkeypatc
     update_view = Mock(side_effect=update)
     monkeypatch.setattr(liveness_view, "update", update_view)
 
+    def check_membership():
+        update_view.assert_called_once_with(second.table)
+        assert liveness_view.get_table()["n1"].incarnation == 1
+
+    routing_view.update.reset_mock(side_effect=True)
+    routing_view.update.side_effect = check_membership
     receiver.handle(second)
 
+    routing_view.update.assert_called_once_with()
     update_view.assert_called_once_with(second.table)
     assert liveness_view.get_table()["n1"].incarnation == 1
     assert registry.latest("n2") is None
@@ -96,7 +106,7 @@ def test_handle_stores_new_table_before_updating_liveness(components, monkeypatc
 
 @pytest.mark.parametrize("status", list(NodeStatus))
 def test_handle_returns_fixed_compatibility_hints(components, status):
-    receiver, _, _, _ = components
+    receiver, _, _, _, _ = components
     request = make_gossip_request("n1", "n2")
     request.table[1] = request.table[1].model_copy(update={"status": status, "ready": False})
 
@@ -109,11 +119,12 @@ def test_handle_returns_fixed_compatibility_hints(components, status):
 def test_invalid_context_logs_error_and_keeps_registry_intact(
     components, monkeypatch, caplog, has_previous_table
 ):
-    receiver, registry, liveness_view, clock = components
+    receiver, registry, liveness_view, clock, routing_view = components
     if has_previous_table:
         receiver.handle(make_gossip_request("n1", "n2"))
     previous = registry.latest("n2")
     clock.reset_mock()
+    routing_view.update.reset_mock()
     update = Mock()
     monkeypatch.setattr(liveness_view, "update", update)
 
@@ -131,10 +142,11 @@ def test_invalid_context_logs_error_and_keeps_registry_intact(
     assert registry.latest("n2") == previous
     clock.assert_not_called()
     update.assert_not_called()
+    routing_view.update.assert_not_called()
 
 
 def test_value_error_from_liveness_is_not_translated(components, monkeypatch):
-    receiver, _, liveness_view, _ = components
+    receiver, _, liveness_view, _, routing_view = components
     error = ValueError("liveness error")
     monkeypatch.setattr(liveness_view, "update", Mock(side_effect=error))
 
@@ -142,3 +154,4 @@ def test_value_error_from_liveness_is_not_translated(components, monkeypatch):
         receiver.handle(make_gossip_request("n1", "n2"))
 
     assert caught.value is error
+    routing_view.update.assert_not_called()

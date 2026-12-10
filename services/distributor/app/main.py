@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from time import monotonic
 
 import httpx
 from fastapi import FastAPI, Request, Response
@@ -35,13 +36,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     config = Config.from_env()
     registry = NodeRegistry()
     liveness_view = LivenessView(config)
-    routing_view = RoutingView(liveness_view)
+    active_group_arbiter = ActiveGroupArbiter(config)
+    routing_view = RoutingView(liveness_view, active_group_arbiter, config.t_start, monotonic)
     app.state.config = config
     app.state.node_registry = registry
     app.state.liveness_view = liveness_view
-    app.state.active_group_arbiter = ActiveGroupArbiter(config)
+    app.state.active_group_arbiter = active_group_arbiter
     app.state.routing_view = routing_view
-    app.state.gossip_receiver = GossipReceiver(config, registry, liveness_view)
+    app.state.gossip_receiver = GossipReceiver(config, registry, liveness_view, routing_view)
     app.state.balancer = RoundRobinBalancer()
     async with httpx.AsyncClient() as http_client:
         app.state.upstream_client = UpstreamClient(http_client, config.t_req)
@@ -68,6 +70,7 @@ async def check(request: Request) -> Response:
 async def internal_state(request: Request) -> DistributorState:
     state = request.app.state
     table = state.liveness_view.get_table()
+    quarantined_ids, routable_ids = state.routing_view.get_snapshot()
     return DistributorState(
         table={
             node_id: MemberState(
@@ -76,8 +79,8 @@ async def internal_state(request: Request) -> DistributorState:
             for node_id, entry in table.items()
         },
         active_group=state.active_group_arbiter.get_active_group(),
-        quarantined_ids=state.routing_view.get_quarantined_ids(),
-        routable_ids=state.routing_view.get_routable_ids(),
+        quarantined_ids=quarantined_ids,
+        routable_ids=routable_ids,
     )
 
 

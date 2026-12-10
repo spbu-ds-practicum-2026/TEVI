@@ -14,6 +14,8 @@ def config():
         nodes={"n2": "http://node2:8080", "n1": "http://node1:8080"},
         t_req=2,
         r_max=0,
+        t=10,
+        t_grace=3,
     )
 
 

@@ -19,6 +19,8 @@ def config_data():
         "nodes": {"n1": "https://node1:8080"},
         "t_req": 1.5,
         "R_max": 1,
+        "T": 2.5,
+        "T_grace": 0.5,
     }
 
 
@@ -37,9 +39,12 @@ def test_load_cluster_config():
         "nodes": raw["nodes"],
         "t_req": raw["t_req"],
         "R_max": raw["R_max"],
+        "T": raw["T"],
+        "T_grace": raw["T_grace"],
     }
     assert isinstance(config.t_req, float)
     assert config.r_max == raw["R_max"]
+    assert config.t_start == raw["T"] + raw["T_grace"]
 
 
 def test_load_from_env(monkeypatch, config_path, config_data):
@@ -49,7 +54,7 @@ def test_load_from_env(monkeypatch, config_path, config_data):
     assert Config.from_env().model_dump(by_alias=True) == config_data
 
 
-@pytest.mark.parametrize("field", ["n0", "nodes", "t_req", "R_max"])
+@pytest.mark.parametrize("field", ["n0", "nodes", "t_req", "R_max", "T", "T_grace"])
 def test_required_fields(config_path, config_data, field):
     del config_data[field]
     config_path.write_text(json.dumps(config_data), encoding="utf-8")
@@ -99,6 +104,27 @@ def test_invalid_field(config_path, config_data, field, value):
 
     with pytest.raises(ValueError, match=rf"\b{field}\b"):
         Config.from_file(config_path)
+
+
+@pytest.mark.parametrize("field", ["T", "T_grace"])
+@pytest.mark.parametrize("value", [0, -1, "2", True, float("nan"), float("inf")])
+def test_invalid_quarantine_timer(config_path, config_data, field, value):
+    config_data[field] = value
+    config_path.write_text(json.dumps(config_data), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=rf"\b{field}\b"):
+        Config.from_file(config_path)
+
+
+def test_quarantine_duration_is_sum_of_configured_timers(config_data):
+    assert Config.model_validate(config_data).t_start == 3.0
+
+
+def test_rejects_non_finite_sum_of_quarantine_timers(config_data):
+    config_data.update(T=1e308, T_grace=1e308)
+
+    with pytest.raises(ValueError, match=r"T \+ T_grace must be finite"):
+        Config.model_validate(config_data)
 
 
 @pytest.mark.parametrize("r_max", [0, 3])

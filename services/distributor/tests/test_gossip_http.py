@@ -13,10 +13,10 @@ from app.services.upstream_client import UpstreamClient
 
 
 @pytest.fixture
-def open_client(monkeypatch, tmp_path):
+def open_client(monkeypatch, tmp_path, routing_clock):
     config_path = tmp_path / "cluster.json"
     config_path.write_text(
-        '{"n0":2,"nodes":{"n2":"http://node2","n1":"http://node1"},"t_req":2,"R_max":1}',
+        '{"n0":2,"nodes":{"n2":"http://node2","n1":"http://node1"},"t_req":2,"R_max":1,"T":10,"T_grace":3}',
         encoding="utf-8",
     )
     monkeypatch.setenv("CONFIG_PATH", str(config_path))
@@ -209,7 +209,7 @@ def test_internal_state_before_gossip(open_client):
     asyncio.run(check())
 
 
-def test_internal_state_repeated_reads_use_shared_routing_view(open_client, monkeypatch):
+def test_internal_state_repeated_reads_use_shared_routing_view(open_client, monkeypatch, routing_clock):
     async def check():
         async with open_client() as client:
             message = gossip_message(node_ids=("n2", "n1"), incarnation=7)
@@ -220,6 +220,9 @@ def test_internal_state_repeated_reads_use_shared_routing_view(open_client, monk
             saved_table, received_at = registry.latest("n1")
             original_table = liveness.get_table()
 
+            routing_clock.return_value += app.state.config.t_start
+            get_snapshot = Mock(wraps=app.state.routing_view.get_snapshot)
+            monkeypatch.setattr(app.state.routing_view, "get_snapshot", get_snapshot)
             get_routable_ids = Mock(wraps=app.state.routing_view.get_routable_ids)
             monkeypatch.setattr(app.state.routing_view, "get_routable_ids", get_routable_ids)
             balancer_pick = Mock(wraps=app.state.balancer.pick)
@@ -246,16 +249,17 @@ def test_internal_state_repeated_reads_use_shared_routing_view(open_client, monk
             assert registry.latest("n2") is None
             balancer_pick.assert_not_called()
             upstream.assert_not_awaited()
-            assert get_routable_ids.call_count == 2
+            assert get_snapshot.call_count == 2
+            get_routable_ids.assert_not_called()
 
             assert (await client.post("/v1/check", headers={"X-User-Id": "demo"})).status_code == 200
-            assert get_routable_ids.call_count == 3
+            get_routable_ids.assert_called_once_with()
             balancer_pick.assert_called_once_with("demo", expected["routable_ids"])
 
     asyncio.run(check())
 
 
-def test_health_and_check_follow_gossip_state(open_client, monkeypatch):
+def test_health_and_check_follow_gossip_state(open_client, monkeypatch, routing_clock):
     upstream_check = AsyncMock(
         return_value=httpx.Response(200, content=b"ok", headers={"Content-Type": "text/plain"})
     )
@@ -281,9 +285,13 @@ def test_health_and_check_follow_gossip_state(open_client, monkeypatch):
                     "n2": {"status": "alive", "incarnation": 1, "ready": False},
                 },
                 "active_group": ["n1", "n2"],
-                "quarantined_ids": [],
-                "routable_ids": ["n1", "n2"],
+                "quarantined_ids": ["n1", "n2"],
+                "routable_ids": [],
             }
+            assert (await client.post("/v1/check", headers=headers)).status_code == 503
+            upstream_check.assert_not_awaited()
+
+            routing_clock.return_value += app.state.config.t_start
             response = await client.post("/v1/check", headers=headers, content=b"payload")
             assert response.status_code == 200
             assert response.content == b"ok"
@@ -319,16 +327,19 @@ def test_health_and_check_follow_gossip_state(open_client, monkeypatch):
     asyncio.run(check())
     assert upstream_check.await_count == 4
     assert upstream_check.await_args_list[0].kwargs == {
-        "node_addr": "http://node1", "user_id": "demo-user", "request_id": "2", "body": b"payload",
+        "node_addr": "http://node1", "user_id": "demo-user", "request_id": "3", "body": b"payload",
     }
 
 
-def test_retry_routes_to_node_made_alive_by_gossip_during_request(open_client, monkeypatch):
+@pytest.mark.parametrize("quarantine_elapsed", [False, True])
+def test_retry_checks_quarantine_of_new_candidate(open_client, monkeypatch, routing_clock, quarantine_elapsed):
     async def check():
         async with open_client() as client:
             first = gossip_message("n1", incarnation=1)
             first["table"][1].update(status="suspect", incarnation=0, ready=False)
             assert (await client.post("/internal/gossip", json=first)).status_code == 200
+
+            routing_clock.return_value += app.state.config.t_start
 
             async def respond(*, node_addr, **kwargs):
                 if node_addr == "http://node1":
@@ -336,6 +347,8 @@ def test_retry_routes_to_node_made_alive_by_gossip_during_request(open_client, m
                     second["table"][0]["status"] = "dead"
                     second["table"][1]["ready"] = False
                     assert (await client.post("/internal/gossip", json=second)).status_code == 200
+                    if quarantine_elapsed:
+                        routing_clock.return_value += app.state.config.t_start
                     return httpx.Response(503)
                 return httpx.Response(200)
 
@@ -343,9 +356,51 @@ def test_retry_routes_to_node_made_alive_by_gossip_during_request(open_client, m
             monkeypatch.setattr(UpstreamClient, "check", upstream)
             response = await client.post("/v1/check", headers={"X-User-Id": "demo-user"})
 
-            assert response.status_code == 200
-            assert [call.kwargs["node_addr"] for call in upstream.await_args_list] == [
-                "http://node1", "http://node2",
-            ]
+            assert response.status_code == (200 if quarantine_elapsed else 503)
+            expected = ["http://node1", "http://node2"] if quarantine_elapsed else ["http://node1"]
+            assert [call.kwargs["node_addr"] for call in upstream.await_args_list] == expected
+
+    asyncio.run(check())
+
+
+def test_membership_transitions_restart_quarantine_without_intermediate_reads(
+    open_client, routing_clock
+):
+    async def check():
+        async with open_client() as client:
+            first = gossip_message(incarnation=1)
+            assert (await client.post("/internal/gossip", json=first)).status_code == 200
+            routing_clock.return_value = 114
+
+            lost = gossip_message(incarnation=1)
+            lost["table"][0]["status"] = "suspect"
+            assert (await client.post("/internal/gossip", json=lost)).status_code == 200
+
+            routing_clock.return_value = 115
+            recovered = gossip_message(incarnation=1)
+            recovered["table"][0].update(incarnation=2, ready=False)
+            assert (await client.post("/internal/gossip", json=recovered)).status_code == 200
+
+            routing_clock.return_value = 124
+            invalid = gossip_message(node_ids=("n1",), incarnation=3)
+            assert (await client.post("/internal/gossip", json=invalid)).status_code == 400
+            assert (await client.post("/internal/gossip", json={"sender": "n1"})).status_code == 422
+            state = (await client.get("/internal/state")).json()
+            assert state["table"]["n1"] == {
+                "status": "alive", "incarnation": 2, "ready": False,
+            }
+            assert state["quarantined_ids"] == ["n1"]
+            assert state["routable_ids"] == ["n2"]
+
+            routing_clock.reset_mock()
+            routing_clock.side_effect = [127.99, 128]
+            state = (await client.get("/internal/state")).json()
+            assert state["quarantined_ids"] == ["n1"]
+            assert state["routable_ids"] == ["n2"]
+            routing_clock.assert_called_once_with()
+
+            state = (await client.get("/internal/state")).json()
+            assert state["quarantined_ids"] == []
+            assert state["routable_ids"] == ["n1", "n2"]
 
     asyncio.run(check())

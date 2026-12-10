@@ -7,6 +7,7 @@ from ..config import Config
 from ..models.gossip import GossipRequest, GossipResponse, validate_gossip_context
 from ..services.liveness_view import LivenessView
 from ..services.node_registry import NodeRegistry
+from ..services.routing_view import RoutingView
 
 
 logger = logging.getLogger(__name__)
@@ -18,10 +19,12 @@ class GossipReceiver:
         config: Config,
         registry: NodeRegistry,
         liveness_view: LivenessView,
+        routing_view: RoutingView,
     ) -> None:
         self._config = config
         self._registry = registry
         self._liveness_view = liveness_view
+        self._routing_view = routing_view
 
     def handle(self, request: GossipRequest) -> GossipResponse:
         try:
@@ -32,6 +35,7 @@ class GossipReceiver:
 
         self._registry.put(request.sender, request.table, time.monotonic())
         self._liveness_view.update(request.table)
+        self._routing_view.update()
         return GossipResponse(
             table=[],
             is_in_active=True,

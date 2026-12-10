@@ -32,6 +32,8 @@ def components(retry_limit):
         nodes={f"n{i}": f"http://node{i}" for i in range(1, 5)},
         t_req=2,
         r_max=retry_limit,
+        t=10,
+        t_grace=3,
     )
     routing_view = create_autospec(RoutingView, instance=True)
     routing_view.get_routable_ids.return_value = ["n2"]
@@ -280,10 +282,10 @@ def test_retries_reuse_request_data_and_round_robin_continues(
     ]
 
 
-def test_fastapi_lifespan_and_routes(monkeypatch, tmp_path):
+def test_fastapi_lifespan_and_routes(monkeypatch, tmp_path, routing_clock):
     config_path = tmp_path / "cluster.json"
     config_path.write_text(
-        '{"n0":1,"nodes":{"n1":"http://node"},"t_req":2,"R_max":2}', encoding="utf-8"
+        '{"n0":1,"nodes":{"n1":"http://node"},"t_req":2,"R_max":2,"T":10,"T_grace":3}', encoding="utf-8"
     )
     monkeypatch.setenv("CONFIG_PATH", str(config_path))
     monkeypatch.setattr(app, "state", type(app.state)())
@@ -320,6 +322,7 @@ def test_fastapi_lifespan_and_routes(monkeypatch, tmp_path):
                     }],
                 })
                 assert gossip.status_code == 200
+                routing_clock.return_value += app.state.config.t_start
                 for headers in headers_by_request:
                     response = await client.post("/v1/check", headers=headers, content=b"request")
                     assert response.status_code == 429

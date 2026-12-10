@@ -1,3 +1,4 @@
+import math
 import os
 import re
 from pathlib import Path
@@ -41,6 +42,18 @@ class Config(BaseModel):
     ] = Field(min_length=1)
     t_req: float = Field(gt=0, allow_inf_nan=False)
     r_max: int = Field(ge=0, alias="R_max")
+    t: float = Field(gt=0, allow_inf_nan=False, alias="T")
+    t_grace: float = Field(gt=0, allow_inf_nan=False, alias="T_grace")
+
+    @property
+    def t_start(self) -> float:
+        return self.t + self.t_grace
+
+    @model_validator(mode="after")
+    def validate_quarantine_duration(self) -> Self:
+        if not math.isfinite(self.t_start):
+            raise ValueError("T + T_grace must be finite")
+        return self
 
     @model_validator(mode="after")
     def validate_node_count(self) -> Self:
