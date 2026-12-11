@@ -15,7 +15,12 @@ class UpstreamClient:
         self._t_req = t_req
 
     async def check(
-        self, node_addr: str, user_id: str, request_id: str, body: bytes
+        self,
+        node_addr: str,
+        user_id: str,
+        request_id: str,
+        body: bytes,
+        content_type: str | None = None,
     ) -> httpx.Response:
         url = httpx.URL(node_addr)
         path, separator, query = url.raw_path.partition(b"?")
@@ -25,11 +30,15 @@ class UpstreamClient:
             path += endpoint
         url = url.copy_with(raw_path=path + separator + query, fragment=None)
 
+        headers = {"X-User-Id": user_id, "X-Request-Id": request_id}
+        if content_type is not None:
+            headers["Content-Type"] = content_type
+
         try:
             async with asyncio.timeout(self._t_req):
                 return await self._client.post(
                     url,
-                    headers={"X-User-Id": user_id, "X-Request-Id": request_id},
+                    headers=headers,
                     content=body,
                     timeout=self._t_req,
                     follow_redirects=False,

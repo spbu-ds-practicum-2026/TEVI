@@ -329,6 +329,7 @@ def test_health_and_check_follow_gossip_state(open_client, monkeypatch, routing_
     assert upstream_check.await_count == 4
     assert upstream_check.await_args_list[0].kwargs == {
         "node_addr": "http://node1", "user_id": "demo-user", "request_id": "3", "body": b"payload",
+        "content_type": None,
     }
 
 

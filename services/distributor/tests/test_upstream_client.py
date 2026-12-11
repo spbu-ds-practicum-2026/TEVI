@@ -13,7 +13,8 @@ from app.services.upstream_errors import (
 
 
 @pytest.mark.parametrize("status", [200, 429, 503, 307])
-def test_check_sends_one_post_and_returns_original_response(status):
+@pytest.mark.parametrize("content_type", [None, "application/json; charset=utf-8", "image/png"])
+def test_check_sends_one_post_and_returns_original_response(status, content_type):
     body = b"\x00\xff{\"x\": 1}\n"
     response = httpx.Response(
         status, content=b"\x00upstream\xff", headers={"Location": "/other"}
@@ -29,7 +30,9 @@ def test_check_sends_one_post_and_returns_original_response(status):
             transport=httpx.MockTransport(handle), follow_redirects=True
         ) as client:
             upstream = UpstreamClient(client, t_req=2)
-            actual = await upstream.check("http://node1:8080", "alice", "req-1", body)
+            actual = await upstream.check(
+                "http://node1:8080", "alice", "req-1", body, content_type=content_type
+            )
             assert not client.is_closed
             return actual
 
@@ -41,6 +44,7 @@ def test_check_sends_one_post_and_returns_original_response(status):
     assert request.url == "http://node1:8080/internal/check"
     assert request.headers["X-User-Id"] == "alice"
     assert request.headers["X-Request-Id"] == "req-1"
+    assert request.headers.get("Content-Type") == content_type
     assert request.content == body
     assert actual is response
     assert actual.status_code == status

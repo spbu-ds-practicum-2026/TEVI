@@ -102,7 +102,7 @@ def test_handler_passes_original_ids_body_and_selected_address(components, user_
     routing_view.get_routable_ids.assert_called_once_with()
     balancer.pick.assert_called_once_with(user_id, ["n2"])
     upstream.check.assert_awaited_once_with(
-        node_addr="http://node2", user_id=user_id, request_id=request_id, body=body
+        node_addr="http://node2", user_id=user_id, request_id=request_id, body=body, content_type=None
     )
 
 
@@ -256,7 +256,8 @@ def test_retries_reuse_request_data_and_round_robin_continues(
     upstream.check.side_effect = [
         httpx.Response(503), httpx.Response(200), httpx.Response(200), httpx.Response(200)
     ]
-    headers = {"X-User-Id": "0042"}
+    content_type = "application/json; charset=utf-8"
+    headers = {"X-User-Id": "0042", "Content-Type": content_type}
     if request_id is not None:
         headers["X-Request-Id"] = request_id
     body = b"\x00\xff original body"
@@ -272,12 +273,18 @@ def test_retries_reuse_request_data_and_round_robin_continues(
 
     request.body.assert_awaited_once_with()
     assert upstream.check.await_args_list == [
-        call(node_addr="http://node1", user_id="0042", request_id=first_id, body=body),
-        call(node_addr="http://node2", user_id="0042", request_id=first_id, body=body),
-        call(node_addr="http://node1", user_id="0042", request_id=next_id, body=b""),
+        call(
+            node_addr="http://node1", user_id="0042", request_id=first_id,
+            body=body, content_type=content_type,
+        ),
+        call(
+            node_addr="http://node2", user_id="0042", request_id=first_id,
+            body=body, content_type=content_type,
+        ),
+        call(node_addr="http://node1", user_id="0042", request_id=next_id, body=b"", content_type=None),
         call(
             node_addr="http://node2", user_id="0042",
-            request_id=str(int(next_id) + 1), body=b"",
+            request_id=str(int(next_id) + 1), body=b"", content_type=None,
         ),
     ]
 
@@ -285,20 +292,27 @@ def test_retries_reuse_request_data_and_round_robin_continues(
 def test_fastapi_lifespan_and_routes(monkeypatch, tmp_path, routing_clock):
     config_path = tmp_path / "cluster.json"
     config_path.write_text(
-        '{"n0":1,"nodes":{"n1":"http://node"},"t_req":2,"R_max":2,"T":10,"T_grace":3,"g":0.5,"T_view":1.5,"arbiter_period":0.5}', encoding="utf-8"
+        '{"n0":2,"nodes":{"n1":"http://node1","n2":"http://node2"},"t_req":2,"R_max":2,"T":10,"T_grace":3,"g":0.5,"T_view":1.5,"arbiter_period":0.5}', encoding="utf-8"
     )
     monkeypatch.setenv("CONFIG_PATH", str(config_path))
     monkeypatch.setattr(app, "state", type(app.state)())
     requests = []
     generator_request_id = str(uuid4())
-    headers_by_request = [
-        {"X-User-Id": "0042"},
-        {"X-User-Id": "demo-user", "X-Request-Id": generator_request_id},
-        {"X-User-Id": "0042"},
+    json_type = "application/json; charset=utf-8"
+    binary_type = "application/vnd.tevi.payload; version=2"
+    cases = [
+        ({"X-User-Id": "0042", "Content-Type": json_type}, b'{ "message": "\xd0\xb0" }\n'),
+        (
+            {"X-User-Id": "demo-user", "X-Request-Id": generator_request_id, "Content-Type": binary_type},
+            b"\x00\xffbinary\r\n",
+        ),
+        ({"X-User-Id": "0042"}, b"\x00\x80untyped"),
     ]
 
     def respond(request):
         requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(503)
         return httpx.Response(429, content=b"quota", headers={"Content-Type": "text/plain"})
 
     async_client = httpx.AsyncClient
@@ -316,15 +330,18 @@ def test_fastapi_lifespan_and_routes(monkeypatch, tmp_path, routing_clock):
                 assert health.json() == {"status": "ok"}
                 gossip = await client.post("/internal/gossip", json={
                     "sender": "n1",
-                    "table": [{
-                        "node_id": "n1", "addr": "node:8080", "status": "alive",
-                        "incarnation": 1, "ready": True,
-                    }],
+                    "table": [
+                        {
+                            "node_id": node_id, "addr": f"{node_id}:8080", "status": "alive",
+                            "incarnation": 1, "ready": True,
+                        }
+                        for node_id in ("n1", "n2")
+                    ],
                 })
                 assert gossip.status_code == 200
                 routing_clock.return_value += app.state.config.t_start
-                for headers in headers_by_request:
-                    response = await client.post("/v1/check", headers=headers, content=b"request")
+                for headers, body in cases:
+                    response = await client.post("/v1/check", headers=headers, content=body)
                     assert response.status_code == 429
                     assert response.content == b"quota"
                     assert response.headers["Content-Type"] == "text/plain"
@@ -333,7 +350,13 @@ def test_fastapi_lifespan_and_routes(monkeypatch, tmp_path, routing_clock):
     asyncio.run(check())
 
     assert [request.headers["X-Request-Id"] for request in requests] == [
-        "1", generator_request_id, "2",
+        "1", "1", generator_request_id, "2",
     ]
-    assert [request.headers["X-User-Id"] for request in requests] == ["0042", "demo-user", "0042"]
-    assert all(request.content == b"request" for request in requests)
+    assert [request.headers["X-User-Id"] for request in requests] == ["0042", "0042", "demo-user", "0042"]
+    assert [request.url.host for request in requests[:2]] == ["node1", "node2"]
+    assert [request.headers.get("Content-Type") for request in requests] == [
+        json_type, json_type, binary_type, None,
+    ]
+    assert [request.content for request in requests] == [
+        cases[0][1], cases[0][1], cases[1][1], cases[2][1],
+    ]
