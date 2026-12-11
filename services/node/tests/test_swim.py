@@ -111,10 +111,10 @@ def test_refute_bumps_and_pushes():
 
 def test_pause_reset_clears_deadlines():
     table, tr, gos, det, clk = make()
-    table.mark_suspect("n2")
-    det._suspect_until["n2"] = clk() + 1
+    det._suspect("n2")
+    assert "n2" in det._suspect_deadline
     det.reset_after_pause()
-    assert det._suspect_until == {}
+    assert det._suspect_deadline == {}
     clk.advance(5)
     det.watch_once()
     assert table.status_of("n2") == Status.SUSPECT
@@ -132,3 +132,63 @@ def test_push_self_sends_full_snapshot():
     tables = [p["table"] for a, path, p in tr.sent if path == "/internal/gossip"]
     assert tables and all(len(t) == len(NODES) for t in tables)
     assert all(any(e["node_id"] == "n1" for e in t) for t in tables)
+
+
+def test_old_deadline_not_kill_new_incarnation():
+    table, tr, gos, det, clk = make()
+    det._suspect("n2")
+    clk.advance(2)
+    table.merge([{"node_id": "n2", "addr": "n2:8080", "status": "suspect",
+                  "incarnation": 1, "ready": False}])
+    clk.advance(1)
+    det.watch_once()
+    assert table.status_of("n2") == Status.SUSPECT
+    clk.advance(3)
+    det.watch_once()
+    assert table.status_of("n2") == Status.DEAD
+
+
+def test_repeated_suspect_keeps_first_deadline():
+    table, tr, gos, det, clk = make()
+    det._suspect("n2")
+    clk.advance(1); det._suspect("n2")
+    clk.advance(1); det._suspect("n2")
+    clk.advance(1)
+    det.watch_once()
+    assert table.status_of("n2") == Status.DEAD
+
+
+def test_late_ping_does_not_suspect_new_incarnation(monkeypatch):
+    table, tr, gos, det, clk = make()
+    monkeypatch.setattr(random, "choice", lambda seq: "n2")
+    async def slow_ping(addr):
+        table.merge([{"node_id": "n2", "addr": "n2:8080", "status": "alive",
+                      "incarnation": 5, "ready": True}])
+        return False
+    async def no_indirect(n, t): return False
+    monkeypatch.setattr(det, "_ping", slow_ping)
+    monkeypatch.setattr(det, "_ping_req", no_indirect)
+    asyncio.run(det._round())
+    assert table.status_of("n2") == Status.ALIVE
+
+
+def test_gossip_targets_suspect_when_alive_empty():
+    nodes2 = {"n1": "n1:8080", "n2": "n2:8080"}
+    clk = Clock()
+    table = MembershipTable(self_id="n1", nodes=nodes2, clock_ns=clk,
+                            wall_ms=lambda: 1, t_start_s=13, pause_gap_s=1)
+    table.init_from_config()
+    table.mark_suspect("n2")
+    gos = GossipService(table, FakeTransport(), self_id="n1", nodes=nodes2)
+    assert gos._pick_targets() == ["n2"]
+
+
+def test_on_pause_only_on_real_gap():
+    table, tr, gos, det, clk = make()
+    calls = []
+    table.on_pause = lambda: calls.append(1)
+    table.sweep()
+    assert calls == []
+    clk.advance(5)
+    table.sweep()
+    assert calls == [1]

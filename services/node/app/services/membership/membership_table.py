@@ -163,8 +163,8 @@ class MembershipTable:
         self._last_tick_ns = now_ns
         if gap > self._pause_gap_ns:
             self._start_quarantine(now_ns, f"разрыв тиков {gap / 1e9:.2f}с (пауза?)")
-        if self.on_pause is not None:
-            self.on_pause()
+            if self.on_pause is not None:
+                self.on_pause()
 
     def _refresh_ready(self, now_ns: int) -> None:
         me = self._entries[self._self_id]
@@ -211,6 +211,14 @@ class MembershipTable:
         if was_ok is True:
             self._start_quarantine(self._clock_ns(), "распределитель недоступен")
         # повторные неудачи карантин не продлевают
+
+    def incarnation_of(self, node_id: str) -> int:
+        e = self._entries.get(node_id)
+        return e.incarnation if e else 0
+
+    def suspect_ids(self) -> list[str]:
+        return [nid for nid, e in self._entries.items()
+                if e.status == Status.SUSPECT and nid != self._self_id]
 
     # --- снимки наружу ---
 
@@ -259,8 +267,12 @@ class MembershipTable:
 
     # --- данные для Егора: эффективное число узлов ---
 
-    def read_membership(self) -> list[NodeEntry]:
-        return list(self._entries.values())
+    def read_membership(self) -> tuple[MembershipView, ...]:
+        return tuple(
+            MembershipView(node_id=e.node_id, status=e.status,
+                           dead_since_ns=e.dead_since_ns)
+            for e in self._entries.values()
+        )
 
     def effective_count(self, hold_ns: int = 0,
                         now_ns: Optional[int] = None) -> int:

@@ -31,9 +31,8 @@ class FailureDetector:
         self._t_susp_ns = int(T_susp_s * 1_000_000_000)
         self._clock = clock_ns or time.monotonic_ns
         self._watch = watch_interval_s
-        self._suspect_until: dict[str, int] = {}
-
-    # --- циклы ---
+        # nid -> (incarnation, deadline_ns)
+        self._suspect_deadline: dict[str, tuple[int, int]] = {}
 
     async def run(self) -> None:
         while True:
@@ -52,12 +51,18 @@ class FailureDetector:
 
     def watch_once(self) -> None:
         now = self._clock()
-        for nid, deadline in list(self._suspect_until.items()):
-            if self._table.status_of(nid) != Status.SUSPECT:
-                self._suspect_until.pop(nid, None)
+        for nid, (inc, deadline) in list(self._suspect_deadline.items()):
+            cur_inc = self._table.incarnation_of(nid)
+            status = self._table.status_of(nid)
+            if status != Status.SUSPECT:
+                self._suspect_deadline.pop(nid, None)   # опровергли/перебили
+                continue
+            if cur_inc != inc:
+                self._suspect_deadline.pop(nid, None)
+                self._suspect_deadline[nid] = (cur_inc, now + self._t_susp_ns)
                 continue
             if now >= deadline:
-                self._suspect_until.pop(nid, None)
+                self._suspect_deadline.pop(nid, None)
                 self._table.mark_dead(nid)
 
     async def _round(self) -> None:
@@ -65,6 +70,7 @@ class FailureDetector:
         if not targets:
             return
         target = random.choice(targets)
+        inc_before = self._table.incarnation_of(target)
         if await self._ping(self._nodes[target]):
             return
         neighbors = [n for n in self._table.alive_ids()
@@ -77,6 +83,8 @@ class FailureDetector:
             )
             if any(r is True for r in results):
                 return
+        if self._table.incarnation_of(target) != inc_before:
+            return
         self._suspect(target)
 
     async def _ping(self, addr: str) -> bool:
@@ -101,24 +109,28 @@ class FailureDetector:
             return False
 
     def _suspect(self, nid: str) -> None:
-        self._table.mark_suspect(nid)
-        self._suspect_until[nid] = self._clock() + self._t_susp_ns
-
-    # --- опровержение и пауза ---
+        inc = self._table.incarnation_of(nid)
+        status = self._table.status_of(nid)
+        if status == Status.DEAD:
+            return
+        if status == Status.ALIVE:
+            self._table.mark_suspect(nid)
+            self._suspect_deadline[nid] = (inc, self._clock() + self._t_susp_ns)
+            return
+        prev = self._suspect_deadline.get(nid)
+        if prev is None or prev[0] != inc:
+            self._suspect_deadline[nid] = (inc, self._clock() + self._t_susp_ns)
 
     def refute(self, observed_inc: int) -> None:
         if self._table.refute_self(observed_inc):
-            self._suspect_until.pop(self._self_id, None)
+            self._suspect_deadline.pop(self._self_id, None)
             try:
                 asyncio.get_running_loop().create_task(self._gossip.push_self())
             except RuntimeError:
-                pass                       # нет цикла разошлётся обычным раундом
+                pass
 
     def reset_after_pause(self) -> None:
-        """После resume не обвиняем здоровых соседей из-за того, что спали."""
-        self._suspect_until.clear()
-
-    # --- роуты (сырые байты, как gossip маршрут в main) ---
+        self._suspect_deadline.clear()
 
     async def on_ping(self, raw: bytes, headers: dict):
         return {"sender": self._self_id,

@@ -135,11 +135,13 @@ class GossipService:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     def _pick_targets(self) -> list[str]:
-        """f случайных Alive (без себя), адреса берём из конфига"""
-        alive = [nid for nid in self._table.alive_ids() if nid in self._nodes]
-        if not alive:
-            return []
-        return random.sample(alive, min(self._f, len(alive)))
+        alive = [n for n in self._table.alive_ids() if n in self._nodes]
+        if alive:
+            return random.sample(alive, min(self._f, len(alive)))
+        suspect = [n for n in self._table.suspect_ids() if n in self._nodes]
+        if suspect:
+            return [random.choice(suspect)]
+        return []
 
     def _snapshot(self) -> list[dict]:
         return [_to_wire(entry) for entry in self._table.snapshot()]

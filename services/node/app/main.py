@@ -30,17 +30,21 @@ _adm_handler.setFormatter(logging.Formatter("%(message)s"))
 admission_log.addHandler(_adm_handler)
 admission_log.setLevel(logging.INFO)
 
-def build_limiter(cfg: NodeConfig):
+def build_limiter(cfg: NodeConfig, table: MembershipTable):
     window_ns = cfg.window_ns
     store = WindowStore(
         window_ns=window_ns,
         idle_ttl_ns=window_ns,
         windows=defaultdict(deque),
     )
-    quota_calculator = QuotaCalculator(limit=cfg.L, n_0=cfg.n0)
+    quota_calculator = QuotaCalculator(
+        limit=cfg.L,
+        n_0=cfg.n0,
+        membership_reader=table.read_membership,
+        hold_ns=cfg.hold_ns,
+    )
     limiter = RateLimiter(store=store, quota_calculator=quota_calculator, clock_ns=clock_ns)
-    log.info("лимитер Егора: L=%d, n_0=%d, q=%d, окно %.1fс",
-             cfg.L, cfg.n0, cfg.L // cfg.n0, cfg.T_s)
+    log.info("лимитер: L=%d, n_0=%d, окно %.1fс", cfg.L, cfg.n0, cfg.T_s)
     return limiter, store
 
 
@@ -83,7 +87,7 @@ async def main() -> None:
     )
     table.init_from_config()
 
-    limiter, store = build_limiter(cfg)
+    limiter, store = build_limiter(cfg, table)
 
     transport = Transport(host=cfg.host, port=cfg.port,
                           default_timeout_s=cfg.gossip_timeout_s)
