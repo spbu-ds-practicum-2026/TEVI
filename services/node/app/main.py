@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import asyncio
 import json
 import logging
@@ -14,6 +15,7 @@ from .services.membership.membership_table import MembershipTable
 from .services.rate_limiter.quota_calculator import QuotaCalculator
 from .services.rate_limiter.rate_limiter import RateLimiter
 from .services.rate_limiter.window_store import WindowStore
+from .services.membership.detector import FailureDetector
 
 logging.basicConfig(
     level=logging.INFO,
@@ -23,22 +25,26 @@ log = logging.getLogger("app")
 
 admission_log = logging.getLogger("admission")
 admission_log.propagate = False
-_adm_handler = logging.StreamHandler()
+_adm_handler = logging.StreamHandler(sys.stdout)
 _adm_handler.setFormatter(logging.Formatter("%(message)s"))
 admission_log.addHandler(_adm_handler)
 admission_log.setLevel(logging.INFO)
 
-def build_limiter(cfg: NodeConfig):
+def build_limiter(cfg: NodeConfig, table: MembershipTable):
     window_ns = cfg.window_ns
     store = WindowStore(
         window_ns=window_ns,
         idle_ttl_ns=window_ns,
         windows=defaultdict(deque),
     )
-    quota_calculator = QuotaCalculator(limit=cfg.L, n_0=cfg.n0)
+    quota_calculator = QuotaCalculator(
+        limit=cfg.L,
+        n_0=cfg.n0,
+        membership_reader=table.read_membership,
+        hold_ns=cfg.hold_ns,
+    )
     limiter = RateLimiter(store=store, quota_calculator=quota_calculator, clock_ns=clock_ns)
-    log.info("лимитер Егора: L=%d, n_0=%d, q=%d, окно %.1fс",
-             cfg.L, cfg.n0, cfg.L // cfg.n0, cfg.T_s)
+    log.info("лимитер: L=%d, n_0=%d, окно %.1fс", cfg.L, cfg.n0, cfg.T_s)
     return limiter, store
 
 
@@ -66,6 +72,8 @@ def _make_gossip_route(gossip: GossipService):
     return route
 
 
+
+
 async def main() -> None:
     cfg = NodeConfig.load()      # M4: общий config/cluster.json через CONFIG_PATH, NODE_ID из env
 
@@ -79,7 +87,7 @@ async def main() -> None:
     )
     table.init_from_config()
 
-    limiter, store = build_limiter(cfg)
+    limiter, store = build_limiter(cfg, table)
 
     transport = Transport(host=cfg.host, port=cfg.port,
                           default_timeout_s=cfg.gossip_timeout_s)
@@ -92,6 +100,18 @@ async def main() -> None:
         gossip_timeout_s=cfg.gossip_timeout_s,
         t_reprobe_s=cfg.T_reprobe_s,
     )
+    detector = FailureDetector(
+        table, transport, gossip,
+        self_id=cfg.self_id, nodes=cfg.nodes,
+        p_s=cfg.p_s, t_ping_s=cfg.t_ping_s, k=cfg.k,
+        T_susp_s=cfg.T_susp_s, clock_ns=clock_ns,
+        watch_interval_s=cfg.sweep_interval_s,
+    )
+    table.on_self_suspect = detector.refute
+    table.on_pause = detector.reset_after_pause
+
+    transport.register("/internal/ping", detector.on_ping)
+    transport.register("/internal/ping-req", detector.on_ping_req)
     handler = NodeHandler(
         table, limiter, transport,
         self_id=cfg.self_id,
@@ -110,6 +130,8 @@ async def main() -> None:
     background = [
         asyncio.create_task(gossip.run()),
         asyncio.create_task(_ticker(table, cfg.sweep_interval_s)),
+        asyncio.create_task(detector.run()),
+        asyncio.create_task(detector.watch()),
     ]
     if store is not None:
         background.append(

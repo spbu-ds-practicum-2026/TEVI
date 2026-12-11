@@ -75,6 +75,7 @@ class MembershipTable:
 
         # хук к детектору
         self.on_self_suspect: Optional[Callable[[int], None]] = None
+        self.on_pause: Optional[Callable[[], None]] = None #хук к паузе
 
     # --- инициализация ---
 
@@ -162,6 +163,8 @@ class MembershipTable:
         self._last_tick_ns = now_ns
         if gap > self._pause_gap_ns:
             self._start_quarantine(now_ns, f"разрыв тиков {gap / 1e9:.2f}с (пауза?)")
+            if self.on_pause is not None:
+                self.on_pause()
 
     def _refresh_ready(self, now_ns: int) -> None:
         me = self._entries[self._self_id]
@@ -183,7 +186,7 @@ class MembershipTable:
         self._refresh_ready(now)
         return self._entries[self._self_id].ready
 
-    # --- hints распределителя только по переходам (edge-triggered) ---
+    # --- hints распределителя только по переходам ---
 
     def apply_hints(self, is_in_active: bool, continuously_live: bool) -> None:
         now = self._clock_ns()
@@ -199,7 +202,7 @@ class MembershipTable:
             self._start_quarantine(now, "вход в активную часть")
         elif lost_continuity:
             self._start_quarantine(now, "выпал из списка живых")
-        # первый ответ (prev=None) и повтор того же флага — no-op
+        # первый ответ (prev=None) и повтор того же флага no-op
         # иначе карантин перезапускался бы вечно и узел не стал бы ready
 
     def on_distributor_unreachable(self) -> None:
@@ -209,6 +212,14 @@ class MembershipTable:
             self._start_quarantine(self._clock_ns(), "распределитель недоступен")
         # повторные неудачи карантин не продлевают
 
+    def incarnation_of(self, node_id: str) -> int:
+        e = self._entries.get(node_id)
+        return e.incarnation if e else 0
+
+    def suspect_ids(self) -> list[str]:
+        return [nid for nid, e in self._entries.items()
+                if e.status == Status.SUSPECT and nid != self._self_id]
+
     # --- снимки наружу ---
 
     def snapshot(self) -> list[NodeEntry]:
@@ -217,11 +228,6 @@ class MembershipTable:
         self._refresh_ready(now)
         return [replace(e) for e in self._entries.values()]
 
-    def read_membership(self) -> tuple[MembershipView, ...]:
-        return tuple(
-            MembershipView(e.node_id, e.status, e.dead_since_ns)
-            for e in self._entries.values()
-        )
 
     def alive_ids(self) -> list[str]:
         return [nid for nid, e in self._entries.items()
@@ -230,10 +236,66 @@ class MembershipTable:
     # --- этап 2: зовёт только FailureDetector ---
 
     def mark_suspect(self, node_id: str) -> None:
-        raise NotImplementedError("этап 2: локальное решение SWIM")
+        entry = self._entries.get(node_id)
+        if entry is None or node_id == self._self_id:
+            return
+        if entry.status == Status.DEAD:
+            return                      
+        entry.status = Status.SUSPECT
+        entry.dead_since_ns = None
+        log.info("SWIM: %s -> Suspect (inc=%d)", node_id, entry.incarnation)
 
     def mark_dead(self, node_id: str) -> None:
-        raise NotImplementedError("этап 2: локальное решение SWIM")
+        entry = self._entries.get(node_id)
+        if entry is None or node_id == self._self_id:
+            return
+        if entry.status != Status.DEAD:
+            entry.status = Status.DEAD
+            entry.dead_since_ns = self._clock_ns()
+            log.info("SWIM: %s -> Dead (inc=%d)", node_id, entry.incarnation)
+        # повторный mark_dead не сдвигает dead_since_ns
 
     def refute_self(self, observed_inc: int) -> bool:
-        raise NotImplementedError("этап 2: опровержение через детектор")
+        me = self._entries[self._self_id]
+        if observed_inc < me.incarnation:
+            return False                # устаревший слух, опровергать нечего
+        me.incarnation = observed_inc + 1
+        me.status = Status.ALIVE
+        me.dead_since_ns = None
+        log.info("опровержение: своя инкарнация -> %d", me.incarnation)
+        return True
+
+    # --- данные для Егора: эффективное число узлов ---
+
+    def read_membership(self) -> tuple[MembershipView, ...]:
+        return tuple(
+            MembershipView(node_id=e.node_id, status=e.status,
+                           dead_since_ns=e.dead_since_ns)
+            for e in self._entries.values()
+        )
+
+    def effective_count(self, hold_ns: int = 0,
+                        now_ns: Optional[int] = None) -> int:
+        now = self._clock_ns() if now_ns is None else now_ns
+        n = 0
+        for e in self._entries.values():
+            if e.status != Status.DEAD:
+                n += 1
+            elif (hold_ns > 0 and e.dead_since_ns is not None
+                  and now - e.dead_since_ns <= hold_ns):
+                n += 1
+        return n
+
+    def alive_count(self) -> int:
+        return sum(1 for e in self._entries.values() if e.status != Status.DEAD)
+
+    def not_dead_ids(self) -> list[str]:
+        return [e.node_id for e in self._entries.values()
+                if e.status != Status.DEAD and e.node_id != self._self_id]
+
+    def status_of(self, node_id: str) -> Optional[Status]:
+        e = self._entries.get(node_id)
+        return e.status if e else None
+
+    def self_incarnation(self) -> int:
+        return self._entries[self._self_id].incarnation

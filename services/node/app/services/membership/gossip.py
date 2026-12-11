@@ -135,11 +135,13 @@ class GossipService:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     def _pick_targets(self) -> list[str]:
-        """f случайных Alive (без себя), адреса берём из конфига"""
-        alive = [nid for nid in self._table.alive_ids() if nid in self._nodes]
-        if not alive:
-            return []
-        return random.sample(alive, min(self._f, len(alive)))
+        alive = [n for n in self._table.alive_ids() if n in self._nodes]
+        if alive:
+            return random.sample(alive, min(self._f, len(alive)))
+        suspect = [n for n in self._table.suspect_ids() if n in self._nodes]
+        if suspect:
+            return [random.choice(suspect)]
+        return []
 
     def _snapshot(self) -> list[dict]:
         return [_to_wire(entry) for entry in self._table.snapshot()]
@@ -191,7 +193,10 @@ class GossipService:
         raise NotImplementedError("reprobe появится вместе с detector.py (этап 2)")
 
     async def push_self(self) -> None:
-        """TODO(этап 2) немедленная рассылка своей записи после опровержения,
-        чтобы не ждать ближайшего раунда g зовётся из detector.refute
-        """
-        raise NotImplementedError("push_self появится вместе с detector.py (этап 2)")
+        snapshot = self._snapshot()
+        tasks = [self._send_to_node(nid, snapshot)
+                 for nid in self._table.alive_ids() if nid in self._nodes]
+        if self._distributor:
+            tasks.append(self._send_to_distributor(snapshot))
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
