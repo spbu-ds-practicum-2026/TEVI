@@ -17,7 +17,7 @@ from app.services.routing_view import RoutingView
 @pytest.fixture
 def components(monkeypatch):
     config = Config(
-        n0=2, nodes={"n1": "http://node1", "n2": "http://node2"}, t_req=2, r_max=0, t=10, t_grace=3
+        n0=2, nodes={"n1": "http://node1", "n2": "http://node2"}, t_req=2, r_max=0, t=10, t_grace=3, g=0.5, t_view=1.5, arbiter_period=0.5
     )
     registry = NodeRegistry()
     liveness_view = LivenessView(config)

@@ -15,7 +15,7 @@ def config():
         t_req=2,
         r_max=0,
         t=10,
-        t_grace=3,
+        t_grace=3, g=0.5, t_view=1.5, arbiter_period=0.5,
     )
 
 

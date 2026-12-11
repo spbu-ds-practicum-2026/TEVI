@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
+from app import main
 from app.clients import gossip_receiver
 from app.main import app
 from app.models.gossip import GossipRequest
@@ -16,7 +17,7 @@ from app.services.upstream_client import UpstreamClient
 def open_client(monkeypatch, tmp_path, routing_clock):
     config_path = tmp_path / "cluster.json"
     config_path.write_text(
-        '{"n0":2,"nodes":{"n2":"http://node2","n1":"http://node1"},"t_req":2,"R_max":1,"T":10,"T_grace":3}',
+        '{"n0":2,"nodes":{"n2":"http://node2","n1":"http://node1"},"t_req":2,"R_max":1,"T":10,"T_grace":3,"g":0.5,"T_view":1.5,"arbiter_period":0.75}',
         encoding="utf-8",
     )
     monkeypatch.setenv("CONFIG_PATH", str(config_path))
@@ -402,5 +403,107 @@ def test_membership_transitions_restart_quarantine_without_intermediate_reads(
             state = (await client.get("/internal/state")).json()
             assert state["quarantined_ids"] == []
             assert state["routable_ids"] == ["n1", "n2"]
+
+    asyncio.run(check())
+
+
+def test_periodic_arbiter_controls_http_routing_and_expires_fresh_tables(
+    open_client, monkeypatch, routing_clock
+):
+    async def check():
+        sleeping = asyncio.Queue()
+        advance = asyncio.Queue()
+
+        async def controlled_sleep(period):
+            sleeping.put_nowait((period, asyncio.current_task()))
+            await advance.get()
+
+        monkeypatch.setattr(main, "sleep", controlled_sleep)
+        monkeypatch.setattr(
+            gossip_receiver, "time", SimpleNamespace(monotonic=routing_clock)
+        )
+        upstream = AsyncMock(return_value=httpx.Response(200))
+        monkeypatch.setattr(UpstreamClient, "check", upstream)
+        headers = {"X-User-Id": "demo"}
+        async with open_client() as client:
+            period, task = await asyncio.wait_for(sleeping.get(), timeout=2)
+            assert period == 0.75
+            for sender in ("n1", "n2"):
+                message = gossip_message(sender, incarnation=2)
+                for record in message["table"]:
+                    if record["node_id"] != sender:
+                        record.update(status="suspect", incarnation=1)
+                assert (await client.post("/internal/gossip", json=message)).status_code == 200
+            state = (await client.get("/internal/state")).json()
+            assert state["active_group"] == ["n1", "n2"]
+            assert state["quarantined_ids"] == ["n1", "n2"]
+
+            routing_clock.return_value = 101
+            advance.put_nowait(None)
+            assert await asyncio.wait_for(sleeping.get(), timeout=2) == (period, task)
+            state = (await client.get("/internal/state")).json()
+            assert state["active_group"] == ["n1"]
+            assert state["quarantined_ids"] == ["n1"]
+            assert state["table"]["n2"]["status"] == "alive"
+            assert (await client.post("/v1/check", headers=headers)).status_code == 503
+            upstream.assert_not_awaited()
+
+            routing_clock.return_value = 113
+            assert (await client.get("/internal/state")).json()["routable_ids"] == ["n1"]
+            assert (await client.post("/v1/check", headers=headers)).status_code == 200
+            assert upstream.await_args.kwargs["node_addr"] == "http://node1"
+
+            advance.put_nowait(None)
+            assert await asyncio.wait_for(sleeping.get(), timeout=2) == (period, task)
+            state = (await client.get("/internal/state")).json()
+            assert state["active_group"] == state["quarantined_ids"] == state["routable_ids"] == []
+            assert (await client.post("/v1/check", headers=headers)).status_code == 503
+            upstream.assert_awaited_once()
+
+        assert task.cancelled()
+
+    asyncio.run(check())
+
+
+def test_repeated_lifespans_cancel_arbiter_on_normal_and_exceptional_exit(
+    open_client, monkeypatch
+):
+    async def check():
+        sleeping = asyncio.Queue()
+
+        async def controlled_sleep(period):
+            sleeping.put_nowait(asyncio.current_task())
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(main, "sleep", controlled_sleep)
+        async with open_client():
+            first = await asyncio.wait_for(sleeping.get(), timeout=2)
+            assert not first.done()
+
+        assert first.cancelled()
+        with pytest.raises(RuntimeError, match="lifespan body failed"):
+            async with open_client():
+                second = await asyncio.wait_for(sleeping.get(), timeout=2)
+                assert second is not first
+                assert not second.done()
+                raise RuntimeError("lifespan body failed")
+
+        assert second.cancelled()
+
+    asyncio.run(check())
+
+
+def test_lifespan_propagates_arbiter_failure(open_client, monkeypatch):
+    async def check():
+        started = asyncio.Event()
+
+        async def failed_sleep(period):
+            started.set()
+            raise RuntimeError("arbiter failed")
+
+        monkeypatch.setattr(main, "sleep", failed_sleep)
+        with pytest.raises(RuntimeError, match="arbiter failed"):
+            async with open_client():
+                await asyncio.wait_for(started.wait(), timeout=2)
 
     asyncio.run(check())

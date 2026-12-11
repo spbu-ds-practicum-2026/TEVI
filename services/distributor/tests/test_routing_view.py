@@ -13,7 +13,7 @@ from app.services.routing_view import RoutingView
 def components():
     config = Config(
         n0=3, nodes={node_id: f"http://{node_id}" for node_id in ("n3", "n2", "n1")},
-        t=8, t_grace=2, t_req=2, r_max=1,
+        t=8, t_grace=2, t_req=2, r_max=1, g=0.5, t_view=1.5, arbiter_period=0.5,
     )
     liveness = LivenessView(config)
     arbiter = Mock(spec=ActiveGroupArbiter)

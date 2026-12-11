@@ -1,5 +1,7 @@
+import asyncio
+from asyncio import sleep
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from time import monotonic
 
 import httpx
@@ -31,12 +33,21 @@ class DistributorState(BaseModel):
     routable_ids: list[str]
 
 
+async def arbiter_loop(
+    arbiter: ActiveGroupArbiter, routing_view: RoutingView, period: float
+) -> None:
+    while True:
+        await sleep(period)
+        if arbiter.update():
+            routing_view.update()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     config = Config.from_env()
     registry = NodeRegistry()
     liveness_view = LivenessView(config)
-    active_group_arbiter = ActiveGroupArbiter(config)
+    active_group_arbiter = ActiveGroupArbiter(config, registry, monotonic)
     routing_view = RoutingView(liveness_view, active_group_arbiter, config.t_start, monotonic)
     app.state.config = config
     app.state.node_registry = registry
@@ -50,7 +61,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.client_handler = ClientHandler(
             config, routing_view, app.state.balancer, app.state.upstream_client
         )
-        yield
+        task = asyncio.create_task(arbiter_loop(active_group_arbiter, routing_view, config.arbiter_period))
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 app = FastAPI(openapi_url=None, lifespan=lifespan)

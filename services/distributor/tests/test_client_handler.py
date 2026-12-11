@@ -33,7 +33,7 @@ def components(retry_limit):
         t_req=2,
         r_max=retry_limit,
         t=10,
-        t_grace=3,
+        t_grace=3, g=0.5, t_view=1.5, arbiter_period=0.5,
     )
     routing_view = create_autospec(RoutingView, instance=True)
     routing_view.get_routable_ids.return_value = ["n2"]
@@ -285,7 +285,7 @@ def test_retries_reuse_request_data_and_round_robin_continues(
 def test_fastapi_lifespan_and_routes(monkeypatch, tmp_path, routing_clock):
     config_path = tmp_path / "cluster.json"
     config_path.write_text(
-        '{"n0":1,"nodes":{"n1":"http://node"},"t_req":2,"R_max":2,"T":10,"T_grace":3}', encoding="utf-8"
+        '{"n0":1,"nodes":{"n1":"http://node"},"t_req":2,"R_max":2,"T":10,"T_grace":3,"g":0.5,"T_view":1.5,"arbiter_period":0.5}', encoding="utf-8"
     )
     monkeypatch.setenv("CONFIG_PATH", str(config_path))
     monkeypatch.setattr(app, "state", type(app.state)())

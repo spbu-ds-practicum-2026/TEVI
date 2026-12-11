@@ -21,6 +21,9 @@ def config_data():
         "R_max": 1,
         "T": 2.5,
         "T_grace": 0.5,
+        "g": 0.5,
+        "T_view": 1.5,
+        "arbiter_period": 0.5,
     }
 
 
@@ -41,6 +44,9 @@ def test_load_cluster_config():
         "R_max": raw["R_max"],
         "T": raw["T"],
         "T_grace": raw["T_grace"],
+        "g": 0.5,
+        "T_view": 1.5,
+        "arbiter_period": 0.5,
     }
     assert isinstance(config.t_req, float)
     assert config.r_max == raw["R_max"]
@@ -54,7 +60,7 @@ def test_load_from_env(monkeypatch, config_path, config_data):
     assert Config.from_env().model_dump(by_alias=True) == config_data
 
 
-@pytest.mark.parametrize("field", ["n0", "nodes", "t_req", "R_max", "T", "T_grace"])
+@pytest.mark.parametrize("field", ["n0", "nodes", "t_req", "R_max", "T", "T_grace", "g", "T_view", "arbiter_period"])
 def test_required_fields(config_path, config_data, field):
     del config_data[field]
     config_path.write_text(json.dumps(config_data), encoding="utf-8")
@@ -106,9 +112,9 @@ def test_invalid_field(config_path, config_data, field, value):
         Config.from_file(config_path)
 
 
-@pytest.mark.parametrize("field", ["T", "T_grace"])
-@pytest.mark.parametrize("value", [0, -1, "2", True, float("nan"), float("inf")])
-def test_invalid_quarantine_timer(config_path, config_data, field, value):
+@pytest.mark.parametrize("field", ["T", "T_grace", "g", "T_view", "arbiter_period"])
+@pytest.mark.parametrize("value", [0, -1, "2", True, float("nan"), float("inf"), float("-inf")])
+def test_invalid_timer(config_path, config_data, field, value):
     config_data[field] = value
     config_path.write_text(json.dumps(config_data), encoding="utf-8")
 
@@ -208,3 +214,19 @@ def test_lifespan_rejects_invalid_config(monkeypatch, config_path):
 
     with pytest.raises(ValueError, match="Invalid cluster configuration"):
         asyncio.run(check_startup())
+
+
+@pytest.mark.parametrize("field", ["T_view", "arbiter_period"])
+def test_arbiter_timer_cannot_be_shorter_than_gossip(config_data, field):
+    config_data[field] = 0.25
+    with pytest.raises(ValueError, match=rf"{field} must be at least g"):
+        Config.model_validate(config_data)
+
+
+@pytest.mark.parametrize(("t_view", "period"), [(0.5, 0.5), (1.25, 0.75)])
+def test_arbiter_timers_can_use_non_recommended_ratios(config_data, t_view, period):
+    config_data.update(T_view=t_view, arbiter_period=period)
+    config = Config.model_validate(config_data)
+
+    assert config.t_view == t_view
+    assert config.arbiter_period == period

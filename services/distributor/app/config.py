@@ -44,6 +44,9 @@ class Config(BaseModel):
     r_max: int = Field(ge=0, alias="R_max")
     t: float = Field(gt=0, allow_inf_nan=False, alias="T")
     t_grace: float = Field(gt=0, allow_inf_nan=False, alias="T_grace")
+    g: float = Field(gt=0, allow_inf_nan=False)
+    t_view: float = Field(gt=0, allow_inf_nan=False, alias="T_view")
+    arbiter_period: float = Field(gt=0, allow_inf_nan=False)
 
     @property
     def t_start(self) -> float:
@@ -59,6 +62,14 @@ class Config(BaseModel):
     def validate_node_count(self) -> Self:
         if self.n0 != len(self.nodes):
             raise ValueError("n0 must equal the number of entries in nodes")
+        return self
+
+    @model_validator(mode="after")
+    def validate_arbiter_periods(self) -> Self:
+        if self.t_view < self.g:
+            raise ValueError("T_view must be at least g")
+        if self.arbiter_period < self.g:
+            raise ValueError("arbiter_period must be at least g")
         return self
 
     @classmethod

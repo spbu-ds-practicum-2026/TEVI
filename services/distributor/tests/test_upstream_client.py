@@ -152,7 +152,7 @@ def test_check_propagates_external_cancellation():
 def test_lifespan_owns_and_closes_one_http_client(monkeypatch, tmp_path, shutdown_error):
     config_path = tmp_path / "cluster.json"
     config_path.write_text(
-        '{"n0":1,"nodes":{"n1":"http://node"},"t_req":0.5,"R_max":0,"T":10,"T_grace":3}', encoding="utf-8"
+        '{"n0":1,"nodes":{"n1":"http://node"},"t_req":0.5,"R_max":0,"T":10,"T_grace":3,"g":0.5,"T_view":1.5,"arbiter_period":0.5}', encoding="utf-8"
     )
     monkeypatch.setenv("CONFIG_PATH", str(config_path))
     monkeypatch.setattr(app, "state", type(app.state)())
