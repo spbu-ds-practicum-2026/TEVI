@@ -34,7 +34,7 @@ def test_internal_check_quarantine_admission_and_quota(caplog):
             t_start_s=config.t_start_s, pause_gap_s=20,
         )
         table.init_from_config()
-        limiter, _ = build_limiter(config)
+        limiter, _ = build_limiter(config, table)
         limiter.clock_ns = lambda: now[0]
         transport = Transport()
         transport.post_raw = AsyncMock(return_value=(200, b"\x00ok", "application/octet-stream"))
@@ -84,9 +84,10 @@ def test_target_error_returns_502_and_admission_still_spends_quota():
             self_id="n1", nodes=nodes, target_addr=TARGET, distributor_addr=None,
             L=1, T_s=10, T_grace_s=3, t_handle_s=0.5,
         )
-        limiter, _ = build_limiter(config)
-        limiter.clock_ns = lambda: 0
         table = MembershipTable(self_id="n1", nodes=nodes, clock_ns=lambda: 0, t_start_s=0)
+        table.init_from_config()
+        limiter, _ = build_limiter(config, table)
+        limiter.clock_ns = lambda: 0
         table.init_from_config()
         transport = Transport()
         transport.post_raw = AsyncMock(side_effect=TransportError(TARGET, "/handle", "offline"))
