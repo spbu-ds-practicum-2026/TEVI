@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from time import monotonic
 
 import httpx
 from fastapi import FastAPI, Request, Response
@@ -7,8 +8,9 @@ from fastapi import FastAPI, Request, Response
 from .clients.client_handler import ClientHandler
 from .clients.gossip_receiver import GossipReceiver
 from .config import Config
+from .events import log_event
 from .models.gossip import GossipRequest, GossipResponse
-from .services.liveness_view import LivenessView
+from .services.arbiter import Arbiter
 from .services.node_registry import NodeRegistry
 from .services.round_robin_balancer import RoundRobinBalancer
 from .services.upstream_client import UpstreamClient
@@ -18,16 +20,20 @@ from .services.upstream_client import UpstreamClient
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     config = Config.from_env()
     app.state.config = config
-    app.state.liveness_view = LivenessView(config)
-    app.state.node_registry = NodeRegistry()
-    app.state.gossip_receiver = GossipReceiver(
-        config, app.state.node_registry, app.state.liveness_view
-    )
+    registry = NodeRegistry()
+    arbiter = Arbiter(config, registry, monotonic)
+    app.state.node_registry = registry
+    app.state.arbiter = arbiter
+    app.state.gossip_receiver = GossipReceiver(config, registry, arbiter, monotonic)
     app.state.balancer = RoundRobinBalancer()
     async with httpx.AsyncClient() as http_client:
         app.state.upstream_client = UpstreamClient(http_client, config.t_req)
         app.state.client_handler = ClientHandler(
-            config, app.state.liveness_view, app.state.balancer, app.state.upstream_client
+            config, app.state.arbiter, app.state.balancer, app.state.upstream_client
+        )
+        log_event(
+            "init", nodes=sorted(config.nodes), active_group=arbiter.get_active_group(),
+            routable_ids=arbiter.get_routable_ids(),
         )
         yield
 

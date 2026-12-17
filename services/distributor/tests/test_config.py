@@ -6,7 +6,7 @@ import pytest
 
 from app.config import Config
 from app.main import app
-from app.services.liveness_view import LivenessView
+from app.services.arbiter import Arbiter
 from app.services.round_robin_balancer import RoundRobinBalancer
 
 
@@ -15,6 +15,7 @@ def config_data():
     return {
         "n0": 1,
         "nodes": {"n1": "https://node1:8080"},
+        "T_view": 1.5,
         "t_req": 1.5,
         "R_max": 1,
     }
@@ -33,6 +34,7 @@ def test_load_cluster_config():
     assert config.model_dump(by_alias=True) == {
         "n0": raw["n0"],
         "nodes": raw["nodes"],
+        "T_view": 1.5,
         "t_req": raw["t_req"],
         "R_max": raw["R_max"],
     }
@@ -47,7 +49,7 @@ def test_load_from_env(monkeypatch, config_path, config_data):
     assert Config.from_env().model_dump(by_alias=True) == config_data
 
 
-@pytest.mark.parametrize("field", ["n0", "nodes", "t_req", "R_max"])
+@pytest.mark.parametrize("field", ["n0", "nodes", "T_view", "t_req", "R_max"])
 def test_required_fields(config_path, config_data, field):
     del config_data[field]
     config_path.write_text(json.dumps(config_data), encoding="utf-8")
@@ -77,6 +79,7 @@ def test_required_fields(config_path, config_data, field):
         ("nodes", {"n1": "http:/node1"}),
         ("nodes", {"n1": "http://node 1:8080"}),
         ("nodes", {"n1": "http://node1:99999"}),
+        *(("T_view", v) for v in (0, -1, "2", True, None, float("nan"), float("inf"), -float("inf"))),
         ("t_req", 0),
         ("t_req", -1),
         ("t_req", "2"),
@@ -150,11 +153,11 @@ def test_lifespan_initializes_components(monkeypatch, config_path, config_data):
     async def check_startup():
         async with app.router.lifespan_context(app):
             assert app.state.config.model_dump(by_alias=True) == config_data
-            assert isinstance(app.state.liveness_view, LivenessView)
+            assert isinstance(app.state.arbiter, Arbiter)
             assert isinstance(app.state.balancer, RoundRobinBalancer)
-            nodes = app.state.liveness_view.live_nodes()
-            assert nodes == list(config_data["nodes"])
-            assert app.state.balancer.pick("alice", nodes) == "n1"
+            nodes = app.state.arbiter.get_routable_ids()
+            assert nodes == []
+            assert app.state.balancer.pick("alice", nodes) is None
 
     asyncio.run(check_startup())
 

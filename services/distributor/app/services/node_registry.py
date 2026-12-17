@@ -22,5 +22,5 @@ class NodeRegistry:
         return {
             node_id: table
             for node_id, (table, received_at) in self._tables.items()
-            if now - received_at <= t_view
+            if now - received_at < t_view
         }

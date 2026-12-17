@@ -9,7 +9,7 @@ from fastapi import Request
 from app.clients.client_handler import ClientHandler
 from app.config import Config
 from app.main import app
-from app.services.liveness_view import LivenessView
+from app.services.arbiter import Arbiter
 from app.services.round_robin_balancer import RoundRobinBalancer
 from app.services.upstream_client import UpstreamClient
 from app.services.upstream_errors import (
@@ -30,16 +30,17 @@ def components(retry_limit):
     config = Config(
         n0=4,
         nodes={f"n{i}": f"http://node{i}" for i in range(1, 5)},
+        t_view=1.5,
         t_req=2,
         r_max=retry_limit,
     )
-    liveness = create_autospec(LivenessView, instance=True)
-    liveness.live_nodes.return_value = ["n2"]
+    arbiter = create_autospec(Arbiter, instance=True)
+    arbiter.get_routable_ids.return_value = ["n2"]
     balancer = Mock(spec=RoundRobinBalancer, wraps=RoundRobinBalancer())
     upstream = create_autospec(UpstreamClient, instance=True)
     upstream.check.return_value = httpx.Response(200)
-    handler = ClientHandler(config, liveness, balancer, upstream)
-    return handler, liveness, balancer, upstream
+    handler = ClientHandler(config, arbiter, balancer, upstream)
+    return handler, arbiter, balancer, upstream
 
 
 def make_request(headers, body=b""):
@@ -56,24 +57,24 @@ def make_request(headers, body=b""):
 
 @pytest.mark.parametrize("value", [None, ""], ids=["missing", "empty"])
 def test_missing_or_empty_user_id_returns_400(components, value):
-    handler, liveness, _, upstream = components
+    handler, arbiter, _, upstream = components
     headers = {} if value is None else {"X-User-Id": value}
 
     response = asyncio.run(handler.handle(make_request(headers)))
 
     assert response.status_code == 400
-    liveness.live_nodes.assert_not_called()
+    arbiter.get_routable_ids.assert_not_called()
     upstream.check.assert_not_called()
 
 
 def test_empty_request_id_returns_400(components):
-    handler, liveness, _, upstream = components
+    handler, arbiter, _, upstream = components
     headers = {"X-User-Id": "1", "X-Request-Id": ""}
 
     response = asyncio.run(handler.handle(make_request(headers)))
 
     assert response.status_code == 400
-    liveness.live_nodes.assert_not_called()
+    arbiter.get_routable_ids.assert_not_called()
     upstream.check.assert_not_called()
 
 
@@ -90,14 +91,14 @@ def test_empty_request_id_returns_400(components):
     ],
 )
 def test_handler_passes_original_ids_body_and_selected_address(components, user_id, request_id):
-    handler, liveness, balancer, upstream = components
+    handler, arbiter, balancer, upstream = components
     headers = {"X-User-Id": user_id, "X-Request-Id": request_id}
     body = b"\x00\xff not JSON\n"
 
     response = asyncio.run(handler.handle(make_request(headers, body)))
 
     assert response.status_code == 200
-    liveness.live_nodes.assert_called_once_with()
+    arbiter.get_routable_ids.assert_called_once_with()
     balancer.pick.assert_called_once_with(user_id, ["n2"])
     upstream.check.assert_awaited_once_with(
         node_addr="http://node2", user_id=user_id, request_id=request_id, body=body
@@ -122,8 +123,8 @@ def test_request_id_counter_advances_only_for_generated_ids(components):
 
 
 def test_no_live_nodes_returns_503_without_upstream_call(components):
-    handler, liveness, balancer, upstream = components
-    liveness.live_nodes.return_value = []
+    handler, arbiter, balancer, upstream = components
+    arbiter.get_routable_ids.return_value = []
 
     response = asyncio.run(handler.handle(make_request({"X-User-Id": "1"})))
 
@@ -134,8 +135,8 @@ def test_no_live_nodes_returns_503_without_upstream_call(components):
 
 @pytest.mark.parametrize("error_type", [UpstreamError, UpstreamPoolTimeoutError])
 def test_upstream_failure_returns_503_after_one_attempt(components, error_type):
-    handler, liveness, balancer, upstream = components
-    liveness.live_nodes.return_value = ["n1", "n2"]
+    handler, arbiter, balancer, upstream = components
+    arbiter.get_routable_ids.return_value = ["n1", "n2"]
     upstream.check.side_effect = error_type("upstream failure")
 
     response = asyncio.run(handler.handle(make_request({"X-User-Id": "1"})))
@@ -156,8 +157,8 @@ def test_unexpected_error_propagates(components):
 @pytest.mark.parametrize("status", [200, 307, 429, 500])
 @pytest.mark.parametrize("content_type", [None, "application/octet-stream"])
 def test_response_preserves_status_body_and_optional_content_type(components, status, content_type):
-    handler, liveness, _, upstream = components
-    liveness.live_nodes.return_value = ["n1", "n2"]
+    handler, arbiter, _, upstream = components
+    arbiter.get_routable_ids.return_value = ["n1", "n2"]
     body = b"\x00\xff upstream\n"
     headers = {"Connection": "close", "X-Upstream": "private"}
     if content_type is not None:
@@ -179,8 +180,8 @@ def test_response_preserves_status_body_and_optional_content_type(components, st
     [503, UpstreamTimeoutError("timeout"), UpstreamConnectionError("connection lost")],
 )
 def test_retryable_failure_uses_another_node(components, failure):
-    handler, liveness, balancer, upstream = components
-    liveness.live_nodes.return_value = ["n1", "n2"]
+    handler, arbiter, balancer, upstream = components
+    arbiter.get_routable_ids.return_value = ["n1", "n2"]
     first_result = httpx.Response(failure) if isinstance(failure, int) else failure
     upstream.check.side_effect = [first_result, httpx.Response(200, content=b"ok")]
 
@@ -192,13 +193,13 @@ def test_retryable_failure_uses_another_node(components, failure):
         "http://node1", "http://node2",
     ]
     assert balancer.pick.call_args_list == [call("1", ["n1", "n2"]), call("1", ["n2"])]
-    assert liveness.live_nodes.call_count == 2
+    assert arbiter.get_routable_ids.call_count == 2
 
 
 @pytest.mark.parametrize(("retry_limit", "attempts"), [(0, 1), (1, 2), (2, 3)])
 def test_retry_limit_caps_http_attempts(components, attempts):
-    handler, liveness, balancer, upstream = components
-    liveness.live_nodes.return_value = ["n1", "n2", "n3", "n4"]
+    handler, arbiter, balancer, upstream = components
+    arbiter.get_routable_ids.return_value = ["n1", "n2", "n3", "n4"]
     upstream.check.return_value = httpx.Response(503, content=b"unavailable")
 
     response = asyncio.run(handler.handle(make_request({"X-User-Id": "1"})))
@@ -207,13 +208,13 @@ def test_retry_limit_caps_http_attempts(components, attempts):
     assert response.body == b""
     assert upstream.check.await_count == attempts
     assert balancer.pick.call_count == attempts
-    assert liveness.live_nodes.call_count == attempts
+    assert arbiter.get_routable_ids.call_count == attempts
 
 
 @pytest.mark.parametrize("retry_limit", [5])
 def test_retries_stop_when_all_unique_nodes_are_used(components):
-    handler, liveness, balancer, upstream = components
-    liveness.live_nodes.return_value = ["n1", "n2", "n3"]
+    handler, arbiter, balancer, upstream = components
+    arbiter.get_routable_ids.return_value = ["n1", "n2", "n3"]
     upstream.check.side_effect = UpstreamConnectionError("connection lost")
 
     response = asyncio.run(handler.handle(make_request({"X-User-Id": "1"})))
@@ -231,8 +232,8 @@ def test_retries_stop_when_all_unique_nodes_are_used(components):
 
 
 def test_retry_picks_newly_live_node_from_fresh_list(components):
-    handler, liveness, balancer, upstream = components
-    liveness.live_nodes.side_effect = [["n1", "n2"], ["n1", "n3"]]
+    handler, arbiter, balancer, upstream = components
+    arbiter.get_routable_ids.side_effect = [["n1", "n2"], ["n1", "n3"]]
     upstream.check.side_effect = [httpx.Response(503), httpx.Response(200)]
 
     response = asyncio.run(handler.handle(make_request({"X-User-Id": "1"})))
@@ -249,8 +250,8 @@ def test_retry_picks_newly_live_node_from_fresh_list(components):
 def test_retries_reuse_request_data_and_round_robin_continues(
     components, request_id, first_id, next_id
 ):
-    handler, liveness, _, upstream = components
-    liveness.live_nodes.return_value = ["n1", "n2"]
+    handler, arbiter, _, upstream = components
+    arbiter.get_routable_ids.return_value = ["n1", "n2"]
     upstream.check.side_effect = [
         httpx.Response(503), httpx.Response(200), httpx.Response(200), httpx.Response(200)
     ]
@@ -283,7 +284,7 @@ def test_retries_reuse_request_data_and_round_robin_continues(
 def test_fastapi_lifespan_and_routes(monkeypatch, tmp_path):
     config_path = tmp_path / "cluster.json"
     config_path.write_text(
-        '{"n0":1,"nodes":{"n1":"http://node"},"t_req":2,"R_max":2}', encoding="utf-8"
+        '{"n0":1,"nodes":{"n1":"http://node"},"T_view":1.5,"t_req":2,"R_max":2}', encoding="utf-8"
     )
     monkeypatch.setenv("CONFIG_PATH", str(config_path))
     monkeypatch.setattr(app, "state", type(app.state)())
@@ -312,6 +313,11 @@ def test_fastapi_lifespan_and_routes(monkeypatch, tmp_path):
                 health = await client.get("/health")
                 assert health.status_code == 200
                 assert health.json() == {"status": "ok"}
+                gossip = {"sender": "n1", "table": [{
+                    "node_id": "n1", "addr": "node:8080", "status": "alive",
+                    "incarnation": 1, "ready": False,
+                }]}
+                assert (await client.post("/internal/gossip", json=gossip)).status_code == 200
                 for headers in headers_by_request:
                     response = await client.post("/v1/check", headers=headers, content=b"request")
                     assert response.status_code == 429

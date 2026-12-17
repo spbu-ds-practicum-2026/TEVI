@@ -62,7 +62,7 @@ def test_all_fresh_returns_every_table_when_all_are_fresh():
     assert registry.all_fresh(now=10.0, t_view=2.0) == {"n1": first, "n2": second}
 
 
-def test_all_fresh_includes_boundary_and_keeps_stale_tables_in_registry():
+def test_all_fresh_excludes_boundary_and_keeps_stale_tables_in_registry():
     registry = NodeRegistry()
     fresh = make_table("n1")
     boundary = make_table("n2")
@@ -71,7 +71,7 @@ def test_all_fresh_includes_boundary_and_keeps_stale_tables_in_registry():
     registry.put("n2", boundary, ts=8.0)
     registry.put("n3", stale, ts=7.75)
 
-    assert registry.all_fresh(now=10.0, t_view=2.0) == {"n1": fresh, "n2": boundary}
+    assert registry.all_fresh(now=10.0, t_view=2.0) == {"n1": fresh}
     assert registry.all_fresh(now=12.0, t_view=2.0) == {}
     assert registry.latest("n1") == (fresh, 9.0)
     assert registry.latest("n2") == (boundary, 8.0)
@@ -97,8 +97,8 @@ def test_reads_share_original_table_but_all_fresh_returns_a_new_dict():
     latest = registry.latest("n1")
     assert latest is not None
     assert latest[0] is table
-    fresh = registry.all_fresh(now=10.0, t_view=0.0)
+    fresh = registry.all_fresh(now=10.0, t_view=0.1)
     assert fresh["n1"] is table
     fresh.clear()
 
-    assert registry.all_fresh(now=10.0, t_view=0.0) == {"n1": table}
+    assert registry.all_fresh(now=10.0, t_view=0.1) == {"n1": table}

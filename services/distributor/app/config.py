@@ -39,6 +39,7 @@ class Config(BaseModel):
         Annotated[str, AfterValidator(validate_node_id)],
         Annotated[str, AfterValidator(validate_node_address)],
     ] = Field(min_length=1)
+    t_view: float = Field(gt=0, allow_inf_nan=False, alias="T_view")
     t_req: float = Field(gt=0, allow_inf_nan=False)
     r_max: int = Field(ge=0, alias="R_max")
 
