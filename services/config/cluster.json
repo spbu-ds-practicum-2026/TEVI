@@ -15,5 +15,7 @@
     "T_view": 2,
     "t_req": 2,
     "R_max": 2,
-    "arbiter_period": 1
+    "arbiter_period": 1,
+    "tau": 2.5,
+    "generation_path": "/data/generation"
 }
