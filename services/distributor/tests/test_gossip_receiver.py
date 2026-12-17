@@ -15,7 +15,7 @@ from app.services.node_registry import NodeRegistry
 @pytest.fixture
 def components():
     config = Config(
-        n0=2, nodes={"n1": "http://node1", "n2": "http://node2"}, t_view=1.5, t_req=2, r_max=0
+        n0=2, nodes={"n1": "http://node1", "n2": "http://node2"}, t=0.25, t_grace=0.25, t_view=1.5, t_req=2, r_max=0
     )
     registry = NodeRegistry()
     arbiter = Mock(spec=Arbiter)

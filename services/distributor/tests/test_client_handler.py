@@ -30,7 +30,7 @@ def components(retry_limit):
     config = Config(
         n0=4,
         nodes={f"n{i}": f"http://node{i}" for i in range(1, 5)},
-        t_view=1.5,
+        t=0.25, t_grace=0.25, t_view=1.5,
         t_req=2,
         r_max=retry_limit,
     )
@@ -101,7 +101,7 @@ def test_handler_passes_original_ids_body_and_selected_address(components, user_
     arbiter.get_routable_ids.assert_called_once_with()
     balancer.pick.assert_called_once_with(user_id, ["n2"])
     upstream.check.assert_awaited_once_with(
-        node_addr="http://node2", user_id=user_id, request_id=request_id, body=body
+        node_addr="http://node2", user_id=user_id, request_id=request_id, body=body, content_type=None
     )
 
 
@@ -255,7 +255,8 @@ def test_retries_reuse_request_data_and_round_robin_continues(
     upstream.check.side_effect = [
         httpx.Response(503), httpx.Response(200), httpx.Response(200), httpx.Response(200)
     ]
-    headers = {"X-User-Id": "0042"}
+    mime = "multipart/form-data; boundary=demo"
+    headers = {"X-User-Id": "0042", "Content-Type": mime}
     if request_id is not None:
         headers["X-Request-Id"] = request_id
     body = b"\x00\xff original body"
@@ -271,12 +272,12 @@ def test_retries_reuse_request_data_and_round_robin_continues(
 
     request.body.assert_awaited_once_with()
     assert upstream.check.await_args_list == [
-        call(node_addr="http://node1", user_id="0042", request_id=first_id, body=body),
-        call(node_addr="http://node2", user_id="0042", request_id=first_id, body=body),
-        call(node_addr="http://node1", user_id="0042", request_id=next_id, body=b""),
+        call(node_addr="http://node1", user_id="0042", request_id=first_id, body=body, content_type=mime),
+        call(node_addr="http://node2", user_id="0042", request_id=first_id, body=body, content_type=mime),
+        call(node_addr="http://node1", user_id="0042", request_id=next_id, body=b"", content_type=None),
         call(
             node_addr="http://node2", user_id="0042",
-            request_id=str(int(next_id) + 1), body=b"",
+            request_id=str(int(next_id) + 1), body=b"", content_type=None,
         ),
     ]
 
@@ -284,11 +285,13 @@ def test_retries_reuse_request_data_and_round_robin_continues(
 def test_fastapi_lifespan_and_routes(monkeypatch, tmp_path):
     config_path = tmp_path / "cluster.json"
     config_path.write_text(
-        '{"n0":1,"nodes":{"n1":"http://node"},"T_view":1.5,"t_req":2,"R_max":2}', encoding="utf-8"
+        '{"n0":1,"nodes":{"n1":"http://node"},"T":0.5,"T_grace":0.25,"T_view":1.5,"t_req":2,"R_max":2}', encoding="utf-8"
     )
     monkeypatch.setenv("CONFIG_PATH", str(config_path))
     monkeypatch.setattr(app, "state", type(app.state)())
     requests = []
+    clock = Mock(return_value=10.0)
+    monkeypatch.setattr("app.main.monotonic", clock)
     generator_request_id = str(uuid4())
     headers_by_request = [
         {"X-User-Id": "0042"},
@@ -318,6 +321,7 @@ def test_fastapi_lifespan_and_routes(monkeypatch, tmp_path):
                     "incarnation": 1, "ready": False,
                 }]}
                 assert (await client.post("/internal/gossip", json=gossip)).status_code == 200
+                clock.return_value = 10.75
                 for headers in headers_by_request:
                     response = await client.post("/v1/check", headers=headers, content=b"request")
                     assert response.status_code == 429

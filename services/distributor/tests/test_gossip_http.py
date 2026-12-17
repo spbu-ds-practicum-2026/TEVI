@@ -16,7 +16,7 @@ from app.services.upstream_client import UpstreamClient
 def open_client(monkeypatch, tmp_path):
     config_path = tmp_path / "cluster.json"
     config_path.write_text(
-        '{"n0":2,"nodes":{"n1":"http://node1","n2":"http://node2"},"T_view":1.5,"t_req":2,"R_max":2}',
+        '{"n0":2,"nodes":{"n1":"http://node1","n2":"http://node2"},"T":0.5,"T_grace":0.25,"T_view":1.5,"t_req":2,"R_max":2}',
         encoding="utf-8",
     )
     monkeypatch.setenv("CONFIG_PATH", str(config_path))
@@ -182,7 +182,7 @@ def test_gossip_from_two_senders_is_stored_independently(open_client, clock):
     asyncio.run(check())
 
 
-def test_health_and_check_work_before_first_gossip(open_client, monkeypatch):
+def test_health_and_check_work_before_first_gossip(open_client, monkeypatch, clock):
     upstream_check = AsyncMock(
         return_value=httpx.Response(200, content=b"ok", headers={"Content-Type": "text/plain"})
     )
@@ -200,15 +200,17 @@ def test_health_and_check_work_before_first_gossip(open_client, monkeypatch):
             assert response.status_code == 503
             upstream_check.assert_not_awaited()
             assert (await client.post("/internal/gossip", json=gossip_message())).status_code == 200
-            response = await client.post(
-                "/v1/check", headers={"X-User-Id": "demo-user"}, content=b"payload"
-            )
+            headers = {"X-User-Id": "demo-user"}
+            assert (await client.post("/v1/check", headers=headers)).status_code == 503
+            upstream_check.assert_not_awaited()
+            clock.return_value = 11.0
+            response = await client.post("/v1/check", headers=headers, content=b"payload")
             assert response.status_code == 200
             assert response.content == b"ok"
 
     asyncio.run(check())
     upstream_check.assert_awaited_once_with(
-        node_addr="http://node1", user_id="demo-user", request_id="2", body=b"payload"
+        node_addr="http://node1", user_id="demo-user", request_id="3", body=b"payload", content_type=None
     )
 
 
@@ -248,11 +250,14 @@ def test_expiration_retry_and_json_events(open_client, clock, monkeypatch, capsy
     ids = {"user_id": "u", "request_id": "r"}
     assert events == [
         {"event": "init", "nodes": ["n1", "n2"], "active_group": [], "routable_ids": []},
+        {"event": "quarantine_started", "node_id": "n1", "deadline_ns": 11_000_000_000},
         {"event": "active_group_changed", "active_group": ["n1"]},
+        {"event": "quarantine_ended", "node_id": "n1", "reason": "expired"},
         {"event": "routing_changed", "routable_ids": ["n1"]},
+        {"event": "quarantine_started", "node_id": "n2", "deadline_ns": 11_750_000_000},
         {"event": "active_group_changed", "active_group": ["n1", "n2"]},
-        {"event": "routing_changed", "routable_ids": ["n1", "n2"]},
         {"event": "forward_attempt", **ids, "node_id": "n1", "attempt": 1},
+        {"event": "quarantine_ended", "node_id": "n2", "reason": "expired"},
         {"event": "active_group_changed", "active_group": ["n2"]},
         {"event": "routing_changed", "routable_ids": ["n2"]},
         {"event": "forward_attempt", **ids, "node_id": "n2", "attempt": 2},
@@ -272,9 +277,49 @@ def test_expired_sender_leaves_before_rejoining(open_client, clock, capsys):
                 assert (await client.post("/internal/gossip", json=invalid)).status_code == status
                 assert capsys.readouterr().out == ""
             assert (await client.post("/internal/gossip", json=message)).status_code == 200
+            assert app.state.arbiter.get_routable_ids() == []
+            clock.return_value = 12.499999
+            assert app.state.arbiter.get_routable_ids() == []
+            clock.return_value = 12.5
+            assert app.state.arbiter.get_routable_ids() == ["n1"]
 
     asyncio.run(check())
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [row["routable_ids"] for row in events if row["event"] == "routing_changed"] == [
-        [], ["n1"]
+        ["n1"], [], ["n1"]
     ]
+
+
+@pytest.mark.parametrize("mime", [None, "application/json; charset=utf-8", "multipart/form-data; boundary=XyZ"])
+def test_proxy_keeps_mime_and_bytes_on_retry(open_client, clock, monkeypatch, mime):
+    sent = []
+    body = b"\x00\xff original\r\n"
+
+    def respond(request):
+        sent.append(request)
+        return httpx.Response(503 if len(sent) == 1 else 200)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kw: real_client(**kw) if kw else real_client(transport=httpx.MockTransport(respond)),
+    )
+
+    async def check():
+        async with open_client() as client:
+            for sender in ("n1", "n2"):
+                response = await client.post("/internal/gossip", json=gossip_message(sender))
+                assert response.status_code == 200
+            clock.return_value = 11.0
+            headers = {"X-User-Id": "user", "X-Request-Id": "req"}
+            if mime is not None:
+                headers["Content-Type"] = mime
+            assert (await client.post("/v1/check", headers=headers, content=body)).status_code == 200
+
+    asyncio.run(check())
+    assert [r.url.host for r in sent] == ["node1", "node2"]
+    for request in sent:
+        assert request.headers.get("Content-Type") == mime
+        assert request.headers["X-User-Id"] == "user"
+        assert request.headers["X-Request-Id"] == "req"
+        assert request.content == body

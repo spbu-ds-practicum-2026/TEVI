@@ -35,6 +35,7 @@ class ClientHandler:
         elif not request_id:
             return Response(status_code=400)
 
+        request_content_type = request.headers.get("Content-Type")
         body = await request.body()
         attempted_nodes: set[str] = set()
         for attempt in range(1, self._config.r_max + 2):
@@ -58,6 +59,7 @@ class ClientHandler:
                     user_id=user_id,
                     request_id=request_id,
                     body=body,
+                    content_type=request_content_type,
                 )
             except (UpstreamTimeoutError, UpstreamConnectionError):
                 continue
