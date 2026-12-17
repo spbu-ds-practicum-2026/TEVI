@@ -50,6 +50,7 @@ class FailureDetector:
             self.watch_once()
 
     def watch_once(self) -> None:
+        self._table.check_pause()
         now = self._clock()
         for nid, (inc, deadline) in list(self._suspect_deadline.items()):
             cur_inc = self._table.incarnation_of(nid)

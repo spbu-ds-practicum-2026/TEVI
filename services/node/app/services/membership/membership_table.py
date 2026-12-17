@@ -166,6 +166,9 @@ class MembershipTable:
             if self.on_pause is not None:
                 self.on_pause()
 
+    def check_pause(self) -> None:
+        self._check_pause(self._clock_ns())
+
     def _refresh_ready(self, now_ns: int) -> None:
         me = self._entries[self._self_id]
         if (not me.ready

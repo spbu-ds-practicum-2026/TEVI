@@ -35,10 +35,10 @@ class FakeGossip:
     async def push_self(self): self.pushed += 1
 
 
-def make():
+def make(pause_gap_s: float = 1000.0):
     clk = Clock()
     table = MembershipTable(self_id="n1", nodes=NODES, clock_ns=clk,
-                            wall_ms=lambda: 1, t_start_s=13, pause_gap_s=1)
+                            wall_ms=lambda: 1, t_start_s=13, pause_gap_s=pause_gap_s)
     table.init_from_config()
     tr = FakeTransport(); gos = FakeGossip()
     det = FailureDetector(table, tr, gos, self_id="n1", nodes=NODES,
@@ -184,7 +184,7 @@ def test_gossip_targets_suspect_when_alive_empty():
 
 
 def test_on_pause_only_on_real_gap():
-    table, tr, gos, det, clk = make()
+    table, tr, gos, det, clk = make(pause_gap_s=1)
     calls = []
     table.on_pause = lambda: calls.append(1)
     table.sweep()
@@ -192,3 +192,10 @@ def test_on_pause_only_on_real_gap():
     clk.advance(5)
     table.sweep()
     assert calls == [1]
+
+def test_pause_before_deadline_processing():
+    table, tr, gos, det, clk = make(pause_gap_s=1)
+    det._suspect("n2")
+    clk.advance(4)
+    det.watch_once()
+    assert table.status_of("n2") == Status.SUSPECT
