@@ -323,3 +323,54 @@ def test_proxy_keeps_mime_and_bytes_on_retry(open_client, clock, monkeypatch, mi
         assert request.headers["X-User-Id"] == "user"
         assert request.headers["X-Request-Id"] == "req"
         assert request.content == body
+
+
+def test_http_partition_continuity_and_no_forward_outside_group(
+    open_client, clock, monkeypatch, capsys
+):
+    upstream = AsyncMock(return_value=httpx.Response(200))
+    monkeypatch.setattr(UpstreamClient, "check", upstream)
+
+    async def check():
+        async with open_client() as client:
+            async def send(message):
+                response = await client.post("/internal/gossip", json=message)
+                assert response.status_code == 200
+                assert response.json() == {
+                    "table": [], "is_in_active": True, "continuously_live": True,
+                }
+
+            async def request():
+                return (await client.post("/v1/check", headers={"X-User-Id": "u"})).status_code
+
+            await send(gossip_message("n1"))
+            await send(gossip_message("n2"))
+            clock.return_value = 11
+            assert await request() == 200
+            split = gossip_message("n2")
+            split["table"][0]["status"] = "suspect"
+            await send(split)
+            assert app.state.arbiter._graph == {"n1": set(), "n2": set()}
+            assert app.state.arbiter.get_active_group() == ["n1"]
+            assert await request() == 200
+            await send(split)
+            clock.return_value = 11.75
+            assert await request() == 503
+            assert app.state.arbiter._graph == {"n2": set()}
+            await send(gossip_message("n1"))
+            assert await request() == 503
+            await send(gossip_message("n2"))
+            assert app.state.arbiter.get_active_group() == ["n1", "n2"]
+            clock.return_value = 12.5
+            assert await request() == 200
+
+    asyncio.run(check())
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["active_group"] for e in events if e["event"] == "active_group_changed"] == [
+        ["n1"], ["n1", "n2"], ["n1"], [], ["n1"], ["n1", "n2"],
+    ]
+    assert [e["routable_ids"] for e in events if e["event"] == "routing_changed"] == [
+        ["n1", "n2"], ["n1"], [], ["n1", "n2"],
+    ]
+    assert [e["request_id"] for e in events if e["event"] == "forward_attempt"] == ["1", "2", "5"]
+    assert [c.kwargs["node_addr"] for c in upstream.await_args_list] == ["http://node1"] * 3
