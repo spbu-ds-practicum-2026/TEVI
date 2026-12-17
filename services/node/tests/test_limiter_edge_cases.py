@@ -2,22 +2,21 @@ from collections import defaultdict, deque
 
 import pytest
 
-from app.services.rate_limiter.quota_calculator import QuotaCalculator
 from app.services.rate_limiter.rate_limiter import RateLimiter
 from app.services.rate_limiter.window_store import WindowStore
 
 
 @pytest.mark.parametrize(("limit", "nodes", "quota"), [(100, 4, 25), (10, 4, 2), (4, 4, 1)])
-def test_fixed_quota_rounds_down_and_is_independent_of_time(limit, nodes, quota):
-    calculator = QuotaCalculator(limit, nodes)
+def test_quota_rounds_down_with_unchanged_membership(limit, nodes, quota, make_quota_calculator):
+    calculator = make_quota_calculator(limit, nodes)
 
     assert calculator.quota_ns(0) == (nodes, quota)
     assert calculator.quota_ns(10_000_000_000) == (nodes, quota)
 
 
-def test_users_have_independent_quotas_and_decisions_expose_quota():
+def test_users_have_independent_quotas_and_decisions_expose_quota(make_quota_calculator):
     store = WindowStore(10, 10, defaultdict(deque))
-    limiter = RateLimiter(store, QuotaCalculator(3, 2), clock_ns=lambda: 4)
+    limiter = RateLimiter(store, make_quota_calculator(3, 2), clock_ns=lambda: 4)
 
     first = limiter.allow("alice")
     denied = limiter.allow("alice")
@@ -28,10 +27,10 @@ def test_users_have_independent_quotas_and_decisions_expose_quota():
     assert other.allowed
 
 
-def test_rejected_requests_do_not_extend_the_window():
+def test_rejected_requests_do_not_extend_the_window(make_quota_calculator):
     now_ns = 0
     store = WindowStore(10, 10, defaultdict(deque))
-    limiter = RateLimiter(store, QuotaCalculator(1, 1), clock_ns=lambda: now_ns)
+    limiter = RateLimiter(store, make_quota_calculator(1, 1), clock_ns=lambda: now_ns)
 
     assert limiter.allow("alice").allowed
     now_ns = 9
@@ -42,10 +41,10 @@ def test_rejected_requests_do_not_extend_the_window():
     assert limiter.allow("alice").admitted_at_ns == 11
 
 
-def test_idle_cleanup_does_not_release_quota_at_the_window_boundary():
+def test_idle_cleanup_does_not_release_quota_at_the_window_boundary(make_quota_calculator):
     now_ns = 0
     store = WindowStore(10, 10, defaultdict(deque))
-    limiter = RateLimiter(store, QuotaCalculator(1, 1), clock_ns=lambda: now_ns)
+    limiter = RateLimiter(store, make_quota_calculator(1, 1), clock_ns=lambda: now_ns)
     assert limiter.allow("alice").allowed
 
     now_ns = 10
