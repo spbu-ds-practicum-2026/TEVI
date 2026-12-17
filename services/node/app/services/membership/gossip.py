@@ -19,6 +19,7 @@ import random
 from typing import Any, Optional
 
 from ...transport import Transport, TransportError
+from .membership_table import Status
 
 log = logging.getLogger(__name__)
 
@@ -185,12 +186,34 @@ class GossipService:
 
     # --- этап 2 зависит от FailureDetector ---
 
+    def _pick_reprobe_target(self) -> Optional[str]:
+        ids = list(self._nodes)
+        n = len(ids)
+        for _ in range(n):
+            nid = ids[self._reprobe_cursor % n]
+            self._reprobe_cursor += 1
+            if nid != self._self_id and self._table.status_of(nid) == Status.DEAD:
+                return nid
+        return None
+
     async def reprobe_run(self) -> None:
-        """TODO(этап 2): раз в T_reprobe слать gossip одному dead из конфигурации
-        (round robin курсором), сливать ответ неудача не даёт Suspect
-        В демо dead статусов нет их ставит только детектор
-        """
-        raise NotImplementedError("reprobe появится вместе с detector.py (этап 2)")
+        while True:
+            try:
+                await self._reprobe_round()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("reprobe round failed")
+            await asyncio.sleep(self._t_reprobe)
+
+    async def _reprobe_round(self) -> None:
+        target = self._pick_reprobe_target()
+        if target is None:
+            return                      # Dead нет — ничего не шлём
+        snapshot = self._snapshot()
+        # _send_to_node сливает ответ по правилам merge; при TransportError
+        # статус не меняется (Dead остаётся Dead, без Suspect, без n/q)
+        await self._send_to_node(target, snapshot)
 
     async def push_self(self) -> None:
         snapshot = self._snapshot()
