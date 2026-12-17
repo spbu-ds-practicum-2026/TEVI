@@ -36,8 +36,8 @@ def test_load_cluster_config():
     assert config.model_dump(by_alias=True) == {
         "n0": raw["n0"],
         "nodes": raw["nodes"],
-        "T": 10,
-        "T_grace": 3,
+        "T": 5,
+        "T_grace": 8,
         "T_view": 1.5,
         "t_req": raw["t_req"],
         "R_max": raw["R_max"],
