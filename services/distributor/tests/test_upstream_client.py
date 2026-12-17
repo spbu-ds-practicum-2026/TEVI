@@ -4,12 +4,16 @@ import httpx
 import pytest
 
 from app.main import app
+from app.models.gossip import GossipVersion
 from app.services.upstream_client import UpstreamClient
 from app.services.upstream_errors import (
     UpstreamConnectionError,
     UpstreamPoolTimeoutError,
     UpstreamTimeoutError,
 )
+
+
+VERSION = GossipVersion(generation=2, issued_at_ns=1234567890123456789)
 
 
 @pytest.mark.parametrize("status", [200, 429, 503, 307])
@@ -32,7 +36,7 @@ def test_check_sends_one_post_and_returns_original_response(status, content_type
             transport=httpx.MockTransport(handle), follow_redirects=True
         ) as client:
             upstream = UpstreamClient(client, t_req=2)
-            actual = await upstream.check("http://node1:8080", "alice", "req-1", body, content_type)
+            actual = await upstream.check("http://node1:8080", "alice", "req-1", body, VERSION, content_type)
             assert not client.is_closed
             return actual
 
@@ -45,6 +49,8 @@ def test_check_sends_one_post_and_returns_original_response(status, content_type
     assert request.headers["X-User-Id"] == "alice"
     assert request.headers["X-Request-Id"] == "req-1"
     assert request.headers.get("Content-Type") == content_type
+    assert request.headers["X-Node-Generation"] == "2"
+    assert request.headers["X-Node-Issued-At-Ns"] == "1234567890123456789"
     assert request.content == body
     assert actual is response
     assert actual.status_code == status
@@ -70,7 +76,7 @@ def test_check_builds_url(address, expected):
 
     async def check():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-            await UpstreamClient(client, t_req=2).check(address, "alice", "req-1", b"")
+            await UpstreamClient(client, t_req=2).check(address, "alice", "req-1", b"", VERSION)
 
     asyncio.run(check())
 
@@ -100,7 +106,7 @@ def test_check_classifies_transport_errors(original_error, expected_error):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
             upstream = UpstreamClient(client, t_req=2)
             with pytest.raises(expected_error) as caught:
-                await upstream.check("http://node", "alice", "req-1", b"")
+                await upstream.check("http://node", "alice", "req-1", b"", VERSION)
             assert caught.value.__cause__ is original
 
     asyncio.run(check())
@@ -124,7 +130,7 @@ def test_check_deadline_includes_reading_response_body():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
             upstream = UpstreamClient(client, t_req=0.02)
             with pytest.raises(UpstreamTimeoutError) as caught:
-                await upstream.check("http://node", "alice", "req-1", b"")
+                await upstream.check("http://node", "alice", "req-1", b"", VERSION)
             assert isinstance(caught.value.__cause__, TimeoutError)
 
     asyncio.run(check())
@@ -142,7 +148,7 @@ def test_check_propagates_external_cancellation():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
             upstream = UpstreamClient(client, t_req=2)
             task = asyncio.create_task(
-                upstream.check("http://node", "alice", "req-1", b"")
+                upstream.check("http://node", "alice", "req-1", b"", VERSION)
             )
             await asyncio.wait_for(started.wait(), timeout=1)
             task.cancel()
@@ -181,7 +187,7 @@ def test_lifespan_owns_and_closes_one_http_client(monkeypatch, tmp_path, shutdow
             upstream = app.state.upstream_client
             assert isinstance(upstream, UpstreamClient)
             for request_id in ("req-1", "req-2"):
-                await upstream.check("http://node", "alice", request_id, b"")
+                await upstream.check("http://node", "alice", request_id, b"", VERSION)
             assert len(created_clients) == 1
             assert not created_clients[0].is_closed
             if shutdown_error:

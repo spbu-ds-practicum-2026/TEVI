@@ -29,7 +29,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     async with httpx.AsyncClient() as http_client:
         app.state.upstream_client = UpstreamClient(http_client, config.t_req)
         app.state.client_handler = ClientHandler(
-            config, app.state.arbiter, app.state.balancer, app.state.upstream_client
+            config, arbiter, registry, app.state.balancer, app.state.upstream_client
         )
         log_event(
             "init", nodes=sorted(config.nodes), active_group=arbiter.get_active_group(),

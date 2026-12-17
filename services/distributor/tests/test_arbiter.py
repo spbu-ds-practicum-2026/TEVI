@@ -1,10 +1,11 @@
 import json
+from itertools import count
 from unittest.mock import Mock
 
 import pytest
 
 from app.config import Config
-from app.models.gossip import NodeEntry, NodeStatus
+from app.models.gossip import GossipVersion, NodeEntry, NodeStatus
 from app.services.arbiter import Arbiter
 from app.services.node_registry import NodeRegistry
 
@@ -18,6 +19,8 @@ def cluster(request):
     registry = NodeRegistry()
     clock = Mock(return_value=10.0)
     arbiter = Arbiter(config, registry, clock)
+
+    sequence = count()
 
     def report(
         sender, status=NodeStatus.ALIVE, ready=False, incarnation=1, received_at=None,
@@ -35,7 +38,8 @@ def cluster(request):
             )
             for node, addr in config.nodes.items()
         ]
-        registry.put(sender, table, clock() if received_at is None else received_at)
+        version = GossipVersion(generation=1, issued_at_ns=next(sequence))
+        assert registry.put(sender, table, version, clock() if received_at is None else received_at)
         arbiter.update_nodes(sender)
 
     return arbiter, registry, clock, report

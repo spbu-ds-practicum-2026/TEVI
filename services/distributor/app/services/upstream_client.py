@@ -2,6 +2,7 @@ import asyncio
 
 import httpx
 
+from ..models.gossip import GossipVersion
 from .upstream_errors import (
     UpstreamConnectionError,
     UpstreamPoolTimeoutError,
@@ -16,7 +17,7 @@ class UpstreamClient:
 
     async def check(
         self, node_addr: str, user_id: str, request_id: str, body: bytes,
-        content_type: str | None = None,
+        version: GossipVersion, content_type: str | None = None,
     ) -> httpx.Response:
         url = httpx.URL(node_addr)
         path, separator, query = url.raw_path.partition(b"?")
@@ -26,7 +27,12 @@ class UpstreamClient:
             path += endpoint
         url = url.copy_with(raw_path=path + separator + query, fragment=None)
 
-        headers = {"X-User-Id": user_id, "X-Request-Id": request_id}
+        headers = {
+            "X-User-Id": user_id,
+            "X-Request-Id": request_id,
+            "X-Node-Generation": str(version.generation),
+            "X-Node-Issued-At-Ns": str(version.issued_at_ns),
+        }
         if content_type is not None:
             headers["Content-Type"] = content_type
 

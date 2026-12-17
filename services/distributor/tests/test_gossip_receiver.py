@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from app.clients import gossip_receiver
 from app.clients.gossip_receiver import GossipReceiver
 from app.config import Config
-from app.models.gossip import GossipRequest, GossipResponse, NodeEntry, NodeStatus
+from app.models.gossip import GossipRequest, GossipResponse, GossipVersion, NodeEntry, NodeStatus
 from app.services.arbiter import Arbiter
 from app.services.node_registry import NodeRegistry
 
@@ -24,17 +24,17 @@ def components():
 
 
 def make_gossip_request(
-    *node_ids: str, incarnation: int = 0, sender: str = "n2"
+    *node_ids: str, incarnation: int = 0, sender: str = "n2", issued: int = 0
 ) -> GossipRequest:
     return GossipRequest(
         sender=sender,
+        version=GossipVersion(generation=1, issued_at_ns=issued),
         table=[
             NodeEntry(
                 node_id=node_id,
                 addr=f"{node_id}:8080",
                 status=NodeStatus.ALIVE,
                 incarnation=incarnation,
-                ready=True,
             )
             for node_id in node_ids
         ],
@@ -54,14 +54,14 @@ def test_handle_stores_table_and_receipt_time_under_sender(components, caplog):
     assert stored[0] is request.table
     assert stored[1] == 10.25
     assert registry.latest("n1") is None
-    assert response == GossipResponse(table=[], is_in_active=True, continuously_live=True)
+    assert response == GossipResponse(table=[])
     assert not caplog.records
 
 
 def test_handle_replaces_table_and_receipt_time(components):
     receiver, registry, _, clock = components
     first = make_gossip_request("n1", "n2")
-    second = make_gossip_request("n2", "n1", incarnation=1)
+    second = make_gossip_request("n2", "n1", incarnation=1, issued=1)
     clock.side_effect = [10.25, 12.5]
 
     receiver.handle(first)
@@ -86,7 +86,7 @@ def test_validates_then_expires_then_records_then_updates(components, monkeypatc
     assert calls.mock_calls == [
         call.validate(request, {"n1", "n2"}),
         call.arbiter.update_latencies(),
-        call.put("n1", request.table, 10.25),
+        call.put(node_id="n1", table=request.table, version=request.version, ts=10.25),
         call.arbiter.update_nodes("n1"),
     ]
     assert registry.latest("n1") == (request.table, 10.25)
@@ -129,3 +129,17 @@ def test_value_error_from_arbiter_is_not_translated(components, monkeypatch):
         receiver.handle(make_gossip_request("n1", "n2"))
 
     assert caught.value is error
+
+
+@pytest.mark.parametrize("issued", [1, 2])
+def test_rejected_version_only_processes_deadlines(components, issued):
+    receiver, registry, arbiter, clock = components
+    first = make_gossip_request("n1", "n2", issued=2)
+    receiver.handle(first)
+    arbiter.reset_mock()
+    clock.return_value = 15
+    rejected = make_gossip_request("n1", "n2", issued=issued, incarnation=99)
+    assert receiver.handle(rejected).model_dump() == {"table": []}
+    assert arbiter.mock_calls == [call.update_latencies()]
+    assert registry.latest("n2") == (first.table, 10.25)
+    assert registry.get_version("n2") == first.version

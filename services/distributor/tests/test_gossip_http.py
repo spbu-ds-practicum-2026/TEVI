@@ -8,7 +8,7 @@ import pytest
 
 from app import main
 from app.main import app
-from app.models.gossip import GossipRequest
+from app.models.gossip import GossipRequest, GossipVersion
 from app.services.upstream_client import UpstreamClient
 
 
@@ -40,23 +40,23 @@ def clock(monkeypatch):
     return monotonic
 
 
-def gossip_message(sender="n1", node_ids=("n1", "n2"), incarnation=0):
+def gossip_message(sender="n1", node_ids=("n1", "n2"), incarnation=0, *, generation=1, issued=0):
     return {
         "sender": sender,
+        "version": {"generation": generation, "issued_at_ns": issued},
         "table": [
             {
                 "node_id": node_id,
                 "addr": f"{node_id}:8080",
                 "status": "alive",
                 "incarnation": incarnation,
-                "ready": True,
             }
             for node_id in node_ids
         ],
     }
 
 
-def test_valid_gossip_returns_flags_and_stores_table(open_client, clock):
+def test_valid_gossip_returns_empty_table_and_stores_table(open_client, clock):
     message = gossip_message()
 
     async def check():
@@ -65,8 +65,6 @@ def test_valid_gossip_returns_flags_and_stores_table(open_client, clock):
             assert response.status_code == 200
             assert response.json() == {
                 "table": [],
-                "is_in_active": True,
-                "continuously_live": True,
             }
             assert app.state.node_registry.latest("n1") == (
                 GossipRequest.model_validate(message).table, 10.25
@@ -80,12 +78,15 @@ def test_valid_gossip_returns_flags_and_stores_table(open_client, clock):
 @pytest.mark.parametrize(
     "message",
     [
-        {"table": gossip_message()["table"]},
+        {k: v for k, v in gossip_message().items() if k != "sender"},
+        {k: v for k, v in gossip_message().items() if k != "version"},
+        gossip_message(issued=True),
+        gossip_message(generation=-1),
         {**gossip_message(), "sender": 1},
         gossip_message(node_ids=("n1", "n1")),
         gossip_message(node_ids=("n2",)),
     ],
-    ids=["missing-field", "wrong-type", "duplicate-node", "missing-sender-entry"],
+    ids=["missing-sender", "missing-version", "boolean-time", "negative-generation", "wrong-type", "duplicate-node", "missing-sender-entry"],
 )
 def test_structural_gossip_errors_return_422(open_client, clock, message):
     async def check():
@@ -139,7 +140,7 @@ def test_contextual_gossip_errors_return_400(open_client, clock, message, expect
 
 def test_rejected_gossip_preserves_table_until_next_valid_request(open_client, clock):
     first = gossip_message(incarnation=1)
-    second = gossip_message(incarnation=2)
+    second = gossip_message(incarnation=2, issued=1)
 
     async def check():
         async with open_client() as client:
@@ -210,7 +211,8 @@ def test_health_and_check_work_before_first_gossip(open_client, monkeypatch, clo
 
     asyncio.run(check())
     upstream_check.assert_awaited_once_with(
-        node_addr="http://node1", user_id="demo-user", request_id="3", body=b"payload", content_type=None
+        node_addr="http://node1", user_id="demo-user", request_id="3", body=b"payload",
+        version=GossipVersion(generation=1, issued_at_ns=0), content_type=None,
     )
 
 
@@ -276,6 +278,7 @@ def test_expired_sender_leaves_before_rejoining(open_client, clock, capsys):
             for invalid, status in ((gossip_message(node_ids=("n1",)), 400), ({}, 422)):
                 assert (await client.post("/internal/gossip", json=invalid)).status_code == status
                 assert capsys.readouterr().out == ""
+            message["version"]["issued_at_ns"] = 1
             assert (await client.post("/internal/gossip", json=message)).status_code == 200
             assert app.state.arbiter.get_routable_ids() == []
             clock.return_value = 12.499999
@@ -295,29 +298,53 @@ def test_proxy_keeps_mime_and_bytes_on_retry(open_client, clock, monkeypatch, mi
     sent = []
     body = b"\x00\xff original\r\n"
 
-    def respond(request):
-        sent.append(request)
-        return httpx.Response(503 if len(sent) == 1 else 200)
-
     real_client = httpx.AsyncClient
-    monkeypatch.setattr(
-        httpx, "AsyncClient",
-        lambda **kw: real_client(**kw) if kw else real_client(transport=httpx.MockTransport(respond)),
-    )
 
     async def check():
+        async def respond(request):
+            sent.append(request)
+            if len(sent) == 1:
+                # A new report arrives while the first upstream request is in flight.
+                await send_report("n2", 7, 42)
+                return httpx.Response(503)
+            return httpx.Response(200)
+
+        async def send_report(node, generation, issued):
+            message = gossip_message(node, generation=generation, issued=issued)
+            response = await client.post("/internal/gossip", json=message)
+            assert response.status_code == 200
+            assert response.json() == {"table": []}
+
+        monkeypatch.setattr(
+            httpx, "AsyncClient",
+            lambda **kw: real_client(**kw) if kw else real_client(transport=httpx.MockTransport(respond)),
+        )
         async with open_client() as client:
-            for sender in ("n1", "n2"):
-                response = await client.post("/internal/gossip", json=gossip_message(sender))
-                assert response.status_code == 200
+            await send_report("n1", 2, 123456789000)
+            await send_report("n2", 6, 1000)
             clock.return_value = 11.0
-            headers = {"X-User-Id": "user", "X-Request-Id": "req"}
+            headers = {
+                "X-User-Id": "user", "X-Request-Id": "req",
+                "X-Node-Generation": "999", "X-Node-Issued-At-Ns": "999",
+            }
             if mime is not None:
                 headers["Content-Type"] = mime
-            assert (await client.post("/v1/check", headers=headers, content=body)).status_code == 200
+            for issued in (None, 123456789001, 123456789000):
+                if issued is not None:
+                    await send_report("n1", 2, issued)
+                assert (await client.post("/v1/check", headers=headers, content=body)).status_code == 200
+                if issued == 123456789001:
+                    assert (await client.post("/v1/check", headers=headers, content=body)).status_code == 200
 
     asyncio.run(check())
-    assert [r.url.host for r in sent] == ["node1", "node2"]
+    assert [
+        (r.url.host, r.headers["X-Node-Generation"], r.headers["X-Node-Issued-At-Ns"])
+        for r in sent
+    ] == [
+        ("node1", "2", "123456789000"), ("node2", "7", "42"),
+        ("node1", "2", "123456789001"), ("node2", "7", "42"),
+        ("node1", "2", "123456789001"),
+    ]
     for request in sent:
         assert request.headers.get("Content-Type") == mime
         assert request.headers["X-User-Id"] == "user"
@@ -337,7 +364,7 @@ def test_http_partition_continuity_and_no_forward_outside_group(
                 response = await client.post("/internal/gossip", json=message)
                 assert response.status_code == 200
                 assert response.json() == {
-                    "table": [], "is_in_active": True, "continuously_live": True,
+                    "table": [],
                 }
 
             async def request():
@@ -347,7 +374,7 @@ def test_http_partition_continuity_and_no_forward_outside_group(
             await send(gossip_message("n2"))
             clock.return_value = 11
             assert await request() == 200
-            split = gossip_message("n2")
+            split = gossip_message("n2", issued=1)
             split["table"][0]["status"] = "suspect"
             await send(split)
             assert app.state.arbiter._graph == {"n1": set(), "n2": set()}
@@ -357,9 +384,9 @@ def test_http_partition_continuity_and_no_forward_outside_group(
             clock.return_value = 11.75
             assert await request() == 503
             assert app.state.arbiter._graph == {"n2": set()}
-            await send(gossip_message("n1"))
+            await send(gossip_message("n1", issued=1))
             assert await request() == 503
-            await send(gossip_message("n2"))
+            await send(gossip_message("n2", issued=2))
             assert app.state.arbiter.get_active_group() == ["n1", "n2"]
             clock.return_value = 12.5
             assert await request() == 200
@@ -374,3 +401,46 @@ def test_http_partition_continuity_and_no_forward_outside_group(
     ]
     assert [e["request_id"] for e in events if e["event"] == "forward_attempt"] == ["1", "2", "5"]
     assert [c.kwargs["node_addr"] for c in upstream.await_args_list] == ["http://node1"] * 3
+
+
+def test_replayed_gossip_does_not_change_graph_or_extend_freshness(open_client, clock, capsys):
+    async def check():
+        async with open_client() as client:
+            arbiter = app.state.arbiter
+            registry = app.state.node_registry
+            assert app.state.client_handler._registry is app.state.gossip_receiver._registry is registry
+            assert arbiter._registry is registry
+
+            async def submit(message):
+                response = await client.post("/internal/gossip", json=message)
+                assert response.status_code == 200
+                assert response.json() == {"table": []}
+
+            original = gossip_message(issued=10**18)
+            await submit(original)
+            clock.return_value = 10.75
+            await submit(gossip_message(issued=10**18 + 1))
+            clock.return_value = 11
+            assert arbiter.get_routable_ids() == ["n1"]
+            capsys.readouterr()
+            rejected = gossip_message(issued=10**18 + 1)
+            rejected["table"][0]["status"] = "dead"
+            clock.return_value = 12.24
+            await submit(rejected)
+            await submit(original)
+            assert registry.latest("n1")[1] == 10.75
+            assert arbiter._graph == {"n1": set()}
+            assert arbiter.get_active_group() == arbiter.get_routable_ids() == ["n1"]
+            assert capsys.readouterr().out == ""
+            clock.return_value = 12.25
+            await submit(original)
+            assert arbiter._graph == {}
+            assert arbiter.get_routable_ids() == []
+            assert registry.get_version("n1").issued_at_ns == 10**18 + 1
+            await submit(gossip_message(generation=2, issued=0))
+            assert arbiter.get_active_group() == ["n1"]
+            assert arbiter.get_routable_ids() == []
+            clock.return_value = 13
+            assert arbiter.get_routable_ids() == ["n1"]
+
+    asyncio.run(check())

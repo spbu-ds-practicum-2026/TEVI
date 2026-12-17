@@ -1,4 +1,5 @@
 import asyncio
+import json
 from unittest.mock import AsyncMock, Mock, call, create_autospec
 from uuid import uuid4
 
@@ -9,7 +10,9 @@ from fastapi import Request
 from app.clients.client_handler import ClientHandler
 from app.config import Config
 from app.main import app
+from app.models.gossip import GossipVersion
 from app.services.arbiter import Arbiter
+from app.services.node_registry import NodeRegistry
 from app.services.round_robin_balancer import RoundRobinBalancer
 from app.services.upstream_client import UpstreamClient
 from app.services.upstream_errors import (
@@ -20,13 +23,23 @@ from app.services.upstream_errors import (
 )
 
 
+VERSION = GossipVersion(generation=1, issued_at_ns=100)
+
+
+@pytest.fixture
+def registry():
+    registry = Mock(spec=NodeRegistry)
+    registry.get_version.return_value = VERSION
+    return registry
+
+
 @pytest.fixture
 def retry_limit():
     return 2
 
 
 @pytest.fixture
-def components(retry_limit):
+def components(retry_limit, registry):
     config = Config(
         n0=4,
         nodes={f"n{i}": f"http://node{i}" for i in range(1, 5)},
@@ -39,7 +52,7 @@ def components(retry_limit):
     balancer = Mock(spec=RoundRobinBalancer, wraps=RoundRobinBalancer())
     upstream = create_autospec(UpstreamClient, instance=True)
     upstream.check.return_value = httpx.Response(200)
-    handler = ClientHandler(config, arbiter, balancer, upstream)
+    handler = ClientHandler(config, arbiter, registry, balancer, upstream)
     return handler, arbiter, balancer, upstream
 
 
@@ -101,7 +114,7 @@ def test_handler_passes_original_ids_body_and_selected_address(components, user_
     arbiter.get_routable_ids.assert_called_once_with()
     balancer.pick.assert_called_once_with(user_id, ["n2"])
     upstream.check.assert_awaited_once_with(
-        node_addr="http://node2", user_id=user_id, request_id=request_id, body=body, content_type=None
+        node_addr="http://node2", user_id=user_id, request_id=request_id, body=body, version=VERSION, content_type=None
     )
 
 
@@ -272,12 +285,12 @@ def test_retries_reuse_request_data_and_round_robin_continues(
 
     request.body.assert_awaited_once_with()
     assert upstream.check.await_args_list == [
-        call(node_addr="http://node1", user_id="0042", request_id=first_id, body=body, content_type=mime),
-        call(node_addr="http://node2", user_id="0042", request_id=first_id, body=body, content_type=mime),
-        call(node_addr="http://node1", user_id="0042", request_id=next_id, body=b"", content_type=None),
+        call(node_addr="http://node1", user_id="0042", request_id=first_id, body=body, version=VERSION, content_type=mime),
+        call(node_addr="http://node2", user_id="0042", request_id=first_id, body=body, version=VERSION, content_type=mime),
+        call(node_addr="http://node1", user_id="0042", request_id=next_id, body=b"", version=VERSION, content_type=None),
         call(
             node_addr="http://node2", user_id="0042",
-            request_id=str(int(next_id) + 1), body=b"", content_type=None,
+            request_id=str(int(next_id) + 1), body=b"", version=VERSION, content_type=None,
         ),
     ]
 
@@ -316,7 +329,7 @@ def test_fastapi_lifespan_and_routes(monkeypatch, tmp_path):
                 health = await client.get("/health")
                 assert health.status_code == 200
                 assert health.json() == {"status": "ok"}
-                gossip = {"sender": "n1", "table": [{
+                gossip = {"sender": "n1", "version": VERSION.model_dump(), "table": [{
                     "node_id": "n1", "addr": "node:8080", "status": "alive",
                     "incarnation": 1, "ready": False,
                 }]}
@@ -336,3 +349,25 @@ def test_fastapi_lifespan_and_routes(monkeypatch, tmp_path):
     ]
     assert [request.headers["X-User-Id"] for request in requests] == ["0042", "demo-user", "0042"]
     assert all(request.content == b"request" for request in requests)
+
+
+@pytest.mark.parametrize("retry_limit", [0])
+@pytest.mark.parametrize("available", [True, False])
+def test_missing_versions_do_not_consume_attempts(components, registry, available, capsys):
+    handler, arbiter, _, upstream = components
+    arbiter.get_routable_ids.return_value = ["n1", "n2", "n3"]
+    registry.get_version.side_effect = lambda node: VERSION if available and node == "n2" else None
+    response = asyncio.run(handler.handle(make_request({"X-User-Id": "u"})))
+    assert registry.get_version.call_args_list == [call("n1"), call("n3"), call("n2")]
+    logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    if available:
+        assert response.status_code == 200
+        upstream.check.assert_awaited_once()
+        assert upstream.check.await_args.kwargs["node_addr"] == "http://node2"
+        assert [(e["event"], e["node_id"], e["attempt"]) for e in logs] == [
+            ("forward_attempt", "n2", 1)
+        ]
+    else:
+        assert response.status_code == 503
+        upstream.check.assert_not_awaited()
+        assert logs == []

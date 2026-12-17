@@ -34,6 +34,9 @@ class GossipReceiver:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         self._arbiter.update_latencies()
-        self._registry.put(request.sender, request.table, self._clock())
-        self._arbiter.update_nodes(request.sender)
-        return GossipResponse(table=[], is_in_active=True, continuously_live=True)
+        accepted = self._registry.put(
+            node_id=request.sender, table=request.table, version=request.version, ts=self._clock()
+        )
+        if accepted:
+            self._arbiter.update_nodes(request.sender)
+        return GossipResponse(table=[])
