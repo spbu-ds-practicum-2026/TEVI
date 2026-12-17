@@ -129,6 +129,7 @@ async def main() -> None:
     server = asyncio.create_task(transport.start())
     background = [
         asyncio.create_task(gossip.run()),
+        asyncio.create_task(gossip.reprobe_run()),
         asyncio.create_task(_ticker(table, cfg.sweep_interval_s)),
         asyncio.create_task(detector.run()),
         asyncio.create_task(detector.watch()),

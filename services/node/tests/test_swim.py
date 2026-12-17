@@ -199,3 +199,66 @@ def test_pause_before_deadline_processing():
     clk.advance(4)
     det.watch_once()
     assert table.status_of("n2") == Status.SUSPECT
+
+class ReplyTransport(FakeTransport):
+    def __init__(self, reply):
+        super().__init__()
+        self.reply = reply
+    async def post(self, addr, path, payload, *, timeout_s=None):
+        self.sent.append((addr, path, payload))
+        if path == "/internal/gossip":
+            return self.reply
+        return await super().post(addr, path, payload, timeout_s=timeout_s)
+
+
+def make_gossip(table, tr):
+    return GossipService(table, tr, self_id="n1", nodes=NODES, distributor_addr=None)
+
+
+def test_reprobe_round_robin_and_none():
+    table, tr, gos, det, clk = make()
+    g = make_gossip(table, FakeTransport())
+    assert g._pick_reprobe_target() is None
+    table.mark_dead("n2"); table.mark_dead("n3")
+    seq = [g._pick_reprobe_target() for _ in range(4)]
+    assert seq == ["n2", "n3", "n2", "n3"]
+
+
+def test_failed_reprobe_keeps_dead_and_quota():
+    table, tr, gos, det, clk = make()
+    tr.down = {"n2:8080"}
+    g = make_gossip(table, tr)
+    table.mark_dead("n2")
+    before = table.effective_count()
+    asyncio.run(g._reprobe_round())
+    assert table.status_of("n2") == Status.DEAD      # не Suspect
+    assert table.effective_count() == before         # квота не тронута
+
+
+def test_http_success_alone_does_not_make_alive():
+    table, tr, gos, det, clk = make()
+    inc = table.incarnation_of("n2")
+    reply = {"table": [{"node_id": "n2", "addr": "n2:8080",
+                        "status": "alive", "incarnation": inc, "ready": True}]}
+    g = make_gossip(table, ReplyTransport(reply))
+    table.mark_dead("n2")
+    asyncio.run(g._reprobe_round())
+    assert table.status_of("n2") == Status.DEAD
+
+
+def test_reprobe_merge_higher_incarnation_revives():
+    table, tr, gos, det, clk = make()
+    reply = {"table": [{"node_id": "n2", "addr": "n2:8080",
+                        "status": "alive", "incarnation": 99, "ready": True}]}
+    g = make_gossip(table, ReplyTransport(reply))
+    table.mark_dead("n2")
+    asyncio.run(g._reprobe_round())
+    assert table.status_of("n2") == Status.ALIVE
+
+
+def test_accept_gossip_from_locally_dead_sender():
+    table, tr, gos, det, clk = make()
+    g = make_gossip(table, FakeTransport())
+    table.mark_dead("n2")
+    res = asyncio.run(g.on_gossip({"sender": "n2", "table": []}))
+    assert any(e["node_id"] == "n1" for e in res["table"])
