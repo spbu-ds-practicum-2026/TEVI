@@ -137,6 +137,18 @@ class MembershipChecker(Checker):
         return (table.keys() == nodes and all(t == table for t in self._tables.values())
                 and (status is None or all(s == status for s, _ in table.values())))
 
+    def consistent_groups(self, groups: list[set[str]]) -> bool:
+        nodes = set().union(*groups)
+        if not groups or not all(groups) or nodes != self._tables.keys() or sum(map(len, groups)) != len(nodes):
+            return False
+        for group in groups:
+            table = self._tables[next(iter(group))]
+            if table.keys() != nodes or any(self._tables[n] != table for n in group):
+                return False
+            if any(table[n][0] != ("alive" if n in group else "dead") for n in nodes):
+                return False
+        return True
+
 
 class QuotaChecker(Checker):
     def __init__(self, verbose: bool = False) -> None:
@@ -156,6 +168,26 @@ class QuotaChecker(Checker):
     def matches(self, nodes: set[str], n: int, q: int) -> bool:
         return self.quotas == dict.fromkeys(nodes, (n, q))
 
+    def matches_groups(self, groups: list[set[str]], limit: int) -> bool:
+        return self.quotas == {n: (len(group), limit // len(group)) for group in groups for n in group}
+
+
+class ActiveGroupChecker(Checker):
+    def __init__(self, verbose: bool = False):
+        self.active: set[str] = set()
+        self.history: list[Event] = []
+        self.verbose = verbose
+
+    def process_event(self, event: Event) -> None:
+        if event["source"] == "distributor" and event["event"] in ("init", "active_group_changed"):
+            previous = self.active
+            self.active = set(event["active_group"])
+            self.history.append(event)
+            if self.verbose and previous != self.active:
+                old = ", ".join(sorted(previous)) or "∅"
+                new = ", ".join(sorted(self.active)) or "∅"
+                print(f"[ACTIVE_GROUP] {old} -> {new}")
+
 
 class RoutingChecker(Checker):
     def __init__(self, verbose: bool = False, show_changes: bool = False) -> None:
@@ -165,10 +197,12 @@ class RoutingChecker(Checker):
         self.routable_ids: list[str] = []
         self.history: list[Event] = []
         self.attempts: list[Event] = []
+        self.timeline: list[Event] = []
 
     def process_event(self, event: Event) -> None:
         if event["source"] != "distributor":
             return
+        self.timeline.append(event)
         if event["event"] == "init":
             self.initialized = True
         if event["event"] in ("init", "routing_changed"):
@@ -180,6 +214,18 @@ class RoutingChecker(Checker):
             self.attempts.append(event)
             if self.verbose:
                 print(f"[SEND] user={event['user_id']} request={event['request_id']} node={event['node_id']}")
+
+    def check_attempts(self) -> None:
+        # Keep source order even when several events share a timestamp.
+        group, routes = set(), set()
+        for event in self.timeline:
+            kind = event["event"]
+            if kind in ("init", "active_group_changed"):
+                group = set(event["active_group"])
+            if kind in ("init", "routing_changed"):
+                routes = set(event["routable_ids"])
+            if kind == "forward_attempt" and event["node_id"] not in group & routes:
+                raise AssertionError(f"Недопустимая пересылка {event}, группа={group}, маршруты={routes}")
 
     def check_no_attempts(self, node: str, start_ns: int, end_ns: int) -> None:
         for attempt in self.attempts:
@@ -238,3 +284,15 @@ def check_hold(membership: MembershipChecker, observer: str, excluded: str,
     if elapsed + tolerance_ns < round(t_hold * 1e9):
         raise AssertionError(f"{observer}: T_hold для {excluded} {elapsed / 1e9:.6f} с < {t_hold} с")
     return elapsed / 1e9
+
+
+def check_group_hold(membership: MembershipChecker, observer: str, nodes: set[str],
+                     change: Event, t_hold: float) -> dict[str, float]:
+    """The oldest N-n still-effective Dead records must all have matured."""
+    at = change["ts_ns"]
+    required = len(nodes) - change["n"]
+    dead = sorted((ts, n) for n in nodes - {observer}
+                  if (ts := membership.dead_since(observer, n, at)) is not None)
+    if not 0 < required <= len(dead):
+        raise AssertionError(f"{observer}: n={change['n']} в {at}, недостаточно Dead: {dead}")
+    return {n: check_hold(membership, observer, n, at, t_hold) for _, n in dead[:required]}

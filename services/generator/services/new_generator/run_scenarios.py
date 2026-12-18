@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .framework import EventCollector
 from .node_failure import ScenarioT03, ScenarioT04
+from .partition_scenarios import ScenarioT05, ScenarioT06
 from .scenario_t02 import ScenarioT02
 
 
@@ -26,8 +27,8 @@ async def main() -> None:
     else:
         compose = ("docker", "compose", "-p", os.environ["COMPOSE_PROJECT_NAME"],
                    "-f", str(services / "docker-compose.yml"))
-        # Select ScenarioT03 or ScenarioT04 here for run_test.sh.
-        scenario = ScenarioT03(config, collector, url, compose)
+        # Select ScenarioT03, ScenarioT04, ScenarioT05 or ScenarioT06 here for run_test.sh.
+        scenario = ScenarioT04(config, collector, url, compose)
     await scenario.run()
     print(f"[PASS] {type(scenario).__name__}")
 
