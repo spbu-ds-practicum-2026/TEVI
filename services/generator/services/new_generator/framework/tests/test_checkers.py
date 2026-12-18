@@ -158,16 +158,16 @@ class StateTests(unittest.TestCase):
         nodes = {"n1", "n2"}
         rows = [dict(node_id=n, status="alive", incarnation=1) for n in nodes]
         for n in sorted(nodes):
-            checker.process_event(dict(event="init", source=n, table=rows))
+            checker.process_event(dict(event="init", source=n, ts_ns=1, generation=1, table=rows))
         self.assertTrue(checker.consistent(nodes, "alive"))
         for n in sorted(nodes):
-            checker.process_event(dict(event="membership_changed", source=n,
+            checker.process_event(dict(event="membership_changed", source=n, ts_ns=2,
                                        changes=[dict(node_id="n2", status="dead", incarnation=2)]))
             if n == "n1":
                 self.assertFalse(checker.consistent(nodes))
         self.assertTrue(checker.consistent(nodes))
         self.assertFalse(checker.consistent(nodes, "alive"))
-        checker.process_event(dict(event="init", source="n2", table=[]))
+        checker.process_event(dict(event="init", source="n2", ts_ns=3, generation=2, table=[]))
         self.assertEqual(checker.get_table("n2"), {})
         self.assertEqual(checker.get_table("n1")["n2"], ("dead", 2))
 
