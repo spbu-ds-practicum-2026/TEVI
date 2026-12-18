@@ -6,7 +6,6 @@ from pydantic import (
     AfterValidator,
     BaseModel,
     Field,
-    StrictBool,
     StrictInt,
     StrictStr,
     field_validator,
@@ -34,7 +33,6 @@ class NodeEntry(BaseModel):
     addr: _NonBlankString
     status: NodeStatus
     incarnation: StrictInt = Field(ge=0)
-    ready: StrictBool
 
     @field_validator("status", mode="before")
     @classmethod
@@ -44,8 +42,14 @@ class NodeEntry(BaseModel):
         return value
 
 
+class GossipVersion(BaseModel, frozen=True):
+    generation: StrictInt = Field(ge=0)
+    issued_at_ns: StrictInt = Field(ge=0)
+
+
 class GossipRequest(BaseModel):
     sender: _NonBlankString
+    version: GossipVersion
     table: list[NodeEntry] = Field(strict=True, min_length=1)
 
     @model_validator(mode="after")
@@ -60,8 +64,6 @@ class GossipRequest(BaseModel):
 
 class GossipResponse(BaseModel):
     table: list[NodeEntry] = Field(strict=True)
-    is_in_active: StrictBool
-    continuously_live: StrictBool
 
 
 def validate_gossip_context(
