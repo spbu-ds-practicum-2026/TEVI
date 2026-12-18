@@ -28,7 +28,7 @@ async def main() -> None:
         compose = ("docker", "compose", "-p", os.environ["COMPOSE_PROJECT_NAME"],
                    "-f", str(services / "docker-compose.yml"))
         # Select ScenarioT03, ScenarioT04, ScenarioT05 or ScenarioT06 here for run_test.sh.
-        scenario = ScenarioT04(config, collector, url, compose)
+        scenario = ScenarioT06(config, collector, url, compose)
     await scenario.run()
     print(f"[PASS] {type(scenario).__name__}")
 
