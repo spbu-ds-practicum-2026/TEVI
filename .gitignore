@@ -1,6 +1,22 @@
+# Редакторы и локальные файлы
 .vscode/
 .idea/
+.DS_Store
+._*
+*~
+*.swp
+
+# Python
 .venv/
+.venv-*/
 __pycache__/
+*.py[cod]
 .pytest_cache/
-*.pyc
+.coverage
+.coverage.*
+htmlcov/
+
+# Локальные журналы испытаний
+*.log
+/requests.jsonl
+/services/requests.jsonl

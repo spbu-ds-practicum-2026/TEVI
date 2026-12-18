@@ -1,6 +1,6 @@
-# Distributor
+# Распределитель TEVI
 
-Выполняй команды из папки `distributor/`.
+[Запуск всего стенда](../../README.md). Для отдельного запуска выполняйте команды из `services/distributor/`.
 
 ## Локальный запуск (Python 3.12)
 
@@ -35,7 +35,7 @@ curl -i http://localhost:8080/health
 
 ## Приём gossip
 
-`POST /internal/gossip` принимает полную таблицу членства с обязательной версией отправителя. Пример запроса для общего `config/cluster.json`:
+`POST /internal/gossip` принимает полную таблицу членства с обязательной версией отправителя. Пример предназначен только для отдельного экземпляра распределителя. На работающем стенде искусственная версия может помешать приёму настоящего gossip.
 
 ```sh
 curl -i http://localhost:8080/internal/gossip \
@@ -44,10 +44,10 @@ curl -i http://localhost:8080/internal/gossip \
     "sender": "n1",
     "version": {"generation": 2, "issued_at_ns": 123456789000},
     "table": [
-      {"node_id": "n1", "addr": "node1:8080", "status": "alive", "incarnation": 1},
-      {"node_id": "n2", "addr": "node2:8080", "status": "alive", "incarnation": 1},
-      {"node_id": "n3", "addr": "node3:8080", "status": "alive", "incarnation": 1},
-      {"node_id": "n4", "addr": "node4:8080", "status": "alive", "incarnation": 1}
+      {"node_id": "n1", "addr": "http://node1:8080", "status": "alive", "incarnation": 1},
+      {"node_id": "n2", "addr": "http://node2:8080", "status": "alive", "incarnation": 1},
+      {"node_id": "n3", "addr": "http://node3:8080", "status": "alive", "incarnation": 1},
+      {"node_id": "n4", "addr": "http://node4:8080", "status": "alive", "incarnation": 1}
     ]
   }'
 ```
