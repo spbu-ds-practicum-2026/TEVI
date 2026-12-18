@@ -262,3 +262,35 @@ def test_accept_gossip_from_locally_dead_sender():
     table.mark_dead("n2")
     res = asyncio.run(g.on_gossip({"sender": "n2", "table": []}))
     assert any(e["node_id"] == "n1" for e in res["table"])
+
+
+class TickingClock:
+    def __init__(self, start=1_000_000_000): self.t = start
+    def __call__(self):
+        self.t += 1
+        return self.t
+
+
+def test_make_version_strictly_increasing():
+    table, tr, gos, det, clk = make()
+    g = GossipService(table, FakeTransport(), self_id="n1", nodes=NODES,
+                      distributor_addr="dist:8080", generation=7,
+                      clock_ns=TickingClock())
+    v1, v2 = g.make_version(), g.make_version()
+    assert v1["generation"] == v2["generation"] == 7
+    assert v2["issued_at_ns"] > v1["issued_at_ns"]
+
+
+def test_version_only_to_distributor():
+    table, tr, gos, det, clk = make()
+    tr = FakeTransport()
+    g = GossipService(table, tr, self_id="n1", nodes=NODES,
+                      distributor_addr="dist:8080", generation=3,
+                      clock_ns=TickingClock())
+    asyncio.run(g._send_to_distributor(g._snapshot()))
+    asyncio.run(g._send_to_node("n2", g._snapshot()))
+    dist = [p for a, path, p in tr.sent if a == "dist:8080"][0]
+    node = [p for a, path, p in tr.sent if a == "n2:8080"][0]
+    assert dist["version"]["generation"] == 3
+    assert isinstance(dist["version"]["issued_at_ns"], int)
+    assert "version" not in node

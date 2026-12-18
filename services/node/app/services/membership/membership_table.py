@@ -1,16 +1,6 @@
-"""membership_table.py локальное представление узла о составе кластера. ДЕМО.
-
-все методы синхронные (без await) в однопоточном asyncio операции атомарны
-dead_since_ns / quarantine_until_ns по сети не передаются
-своя запись по ready и статусу из чужих таблиц не перезаписывается OR по ready применяется только к чужим записям
-dead_since_ns ставится при переходе в Dead и при Dead с большей инкарнацией, повтор той же записи его не сдвигает
-T_start перезапускается только по переходу состояния, не по повтору флага
-_check_pause вызывается ДО проверки истечения карантина
-
-mark_suspect / mark_dead / refute_self заглушки
-"""
 from __future__ import annotations
 
+import json
 import logging
 import time
 from dataclasses import dataclass, replace
@@ -18,6 +8,7 @@ from enum import IntEnum
 from typing import Callable, Optional
 
 log = logging.getLogger(__name__)
+log_events = logging.getLogger("events")
 
 
 class Status(IntEnum):
@@ -37,7 +28,6 @@ class NodeEntry:
     incarnation: int
     ready: bool
     dead_since_ns: Optional[int] = None        # локальное, в snapshot не попадает
-    quarantine_until_ns: Optional[int] = None  # осмысленно только для своей записи
 
 
 @dataclass(frozen=True)
@@ -57,6 +47,7 @@ class MembershipTable:
         wall_ms: Optional[Callable[[], int]] = None,
         t_start_s: float = 13.0,               # T + T_grace
         pause_gap_s: float = 1.0,              # порог детекта паузы
+        protect_s: float = 0.0
     ) -> None:
         if self_id not in nodes:
             raise ValueError(f"self_id={self_id} отсутствует в конфиге узлов")
@@ -64,14 +55,14 @@ class MembershipTable:
         self._nodes = dict(nodes)
         self._clock_ns = clock_ns or time.monotonic_ns
         self._wall_ms = wall_ms or (lambda: int(time.time() * 1000))
-        self._t_start_ns = int(t_start_s * 1_000_000_000)
         self._pause_gap_ns = int(pause_gap_s * 1_000_000_000)
 
         self._entries: dict[str, NodeEntry] = {}
-        self._prev_in_active: Optional[bool] = None
-        self._prev_cont_live: Optional[bool] = None
-        self._prev_distributor_ok: Optional[bool] = None
         self._last_tick_ns = self._clock_ns()
+        self._protect_ns = int(protect_s * 1_000_000_000)
+        self._protect_until_ns: Optional[int] = None
+        self.started_at_ns: Optional[int] = None
+        self.on_membership_change: Optional[Callable[[], None]] = None  # наблюдатель квоты
 
         # хук к детектору
         self.on_self_suspect: Optional[Callable[[int], None]] = None
@@ -89,26 +80,25 @@ class MembershipTable:
                     addr=addr,
                     status=Status.ALIVE,
                     incarnation=self._wall_ms(),
-                    ready=False,
-                    quarantine_until_ns=now + self._t_start_ns,
+                    ready=True,
                 )
             else:
                 self._entries[node_id] = NodeEntry(
                     node_id=node_id, addr=addr, status=Status.ALIVE,
                     incarnation=0, ready=True,
                 )
-        self._prev_in_active = None
-        self._prev_cont_live = None
-        self._prev_distributor_ok = None
         self._last_tick_ns = now
-        log.info("таблица инициализирована: self=%s, узлов=%d, карантин %.1fс",
-                 self._self_id, len(self._entries), self._t_start_ns / 1e9)
+        self.started_at_ns = now
+        self._protect_until_ns = now + self._protect_ns
+        log.info("таблица инициализирована: self=%s, узлов=%d, защитная выдержка %.1fс",
+                 self._self_id, len(self._entries), self._protect_ns / 1e9)
 
     # --- слияние, единственный вход чужих данных ---
 
     def merge(self, remote: list[dict]) -> None:
         """remote — уже нормализованные словари из gossip._normalize."""
         now = self._clock_ns()
+        changes: list[dict] = []
         for item in remote:
             node_id = item.get("node_id")
             entry = self._entries.get(node_id)
@@ -140,80 +130,45 @@ class MembershipTable:
                 entry.incarnation = inc
                 entry.status = status
                 entry.ready = ready
-                if status == Status.DEAD:
-                    # переход в Dead либо Dead с большей инкарнацией
-                    # повтор той же записи сюда не попадает
-                    entry.dead_since_ns = now
-                else:
-                    entry.dead_since_ns = None
+                entry.dead_since_ns = now if status == Status.DEAD else None
+                changes.append({"node_id": node_id,
+                                "status": status.name.lower(),
+                                "incarnation": inc})
             elif remote_key == local_key:
                 entry.ready = entry.ready or ready
-            # remote_key < local_key — устаревшее, игнорируем
-
-    # --- карантин и пауза ---
-
-    def _start_quarantine(self, now_ns: int, reason: str) -> None:
-        me = self._entries[self._self_id]
-        me.ready = False
-        me.quarantine_until_ns = now_ns + self._t_start_ns
-        log.info("карантин T_start запущен заново: %s", reason)
+        self._emit_membership(changes)
 
     def _check_pause(self, now_ns: int) -> None:
         gap = now_ns - self._last_tick_ns
         self._last_tick_ns = now_ns
         if gap > self._pause_gap_ns:
-            self._start_quarantine(now_ns, f"разрыв тиков {gap / 1e9:.2f}с (пауза?)")
             if self.on_pause is not None:
                 self.on_pause()
 
     def check_pause(self) -> None:
         self._check_pause(self._clock_ns())
 
-    def _refresh_ready(self, now_ns: int) -> None:
-        me = self._entries[self._self_id]
-        if (not me.ready
-                and me.quarantine_until_ns is not None
-                and now_ns >= me.quarantine_until_ns):
-            me.ready = True
-            me.quarantine_until_ns = None
-            log.info("карантин истёк, ready=True")
 
     def sweep(self, now_ns: Optional[int] = None) -> None:
         now = self._clock_ns() if now_ns is None else now_ns
         self._check_pause(now)
-        self._refresh_ready(now)
+
+    def protective_active(self, now_ns: Optional[int] = None) -> bool:
+        now = self._clock_ns() if now_ns is None else now_ns
+        return self._protect_until_ns is not None and now < self._protect_until_ns
 
     def self_ready(self) -> bool:
         now = self._clock_ns()
         self._check_pause(now)
-        self._refresh_ready(now)
-        return self._entries[self._self_id].ready
+        return not self.protective_active(now)
 
     # --- hints распределителя только по переходам ---
 
     def apply_hints(self, is_in_active: bool, continuously_live: bool) -> None:
-        now = self._clock_ns()
-        prev_active = self._prev_in_active
-        prev_cont = self._prev_cont_live
-        self._prev_in_active = is_in_active
-        self._prev_cont_live = continuously_live
-        self._prev_distributor_ok = True
-
-        entered_active = prev_active is False and is_in_active
-        lost_continuity = prev_cont is True and not continuously_live
-        if entered_active:
-            self._start_quarantine(now, "вход в активную часть")
-        elif lost_continuity:
-            self._start_quarantine(now, "выпал из списка живых")
-        # первый ответ (prev=None) и повтор того же флага no-op
-        # иначе карантин перезапускался бы вечно и узел не стал бы ready
+        return
 
     def on_distributor_unreachable(self) -> None:
-        was_ok = self._prev_distributor_ok
-        self._prev_distributor_ok = False
-        if was_ok is True:
-            self._start_quarantine(self._clock_ns(), "распределитель недоступен")
-        # повторные неудачи карантин не продлевают
+        return
 
     def incarnation_of(self, node_id: str) -> int:
         e = self._entries.get(node_id)
@@ -226,9 +181,7 @@ class MembershipTable:
     # --- снимки наружу ---
 
     def snapshot(self) -> list[NodeEntry]:
-        now = self._clock_ns()
-        self._check_pause(now)
-        self._refresh_ready(now)
+        self._check_pause(self._clock_ns())
         return [replace(e) for e in self._entries.values()]
 
 
@@ -242,11 +195,13 @@ class MembershipTable:
         entry = self._entries.get(node_id)
         if entry is None or node_id == self._self_id:
             return
-        if entry.status == Status.DEAD:
-            return                      
+        if entry.status != Status.ALIVE:
+            return
         entry.status = Status.SUSPECT
         entry.dead_since_ns = None
         log.info("SWIM: %s -> Suspect (inc=%d)", node_id, entry.incarnation)
+        self._emit_membership([{"node_id": node_id, "status": "suspect",
+                                "incarnation": entry.incarnation}])
 
     def mark_dead(self, node_id: str) -> None:
         entry = self._entries.get(node_id)
@@ -255,6 +210,7 @@ class MembershipTable:
         if entry.status != Status.DEAD:
             entry.status = Status.DEAD
             entry.dead_since_ns = self._clock_ns()
+            self._emit_membership([{"node_id": node_id, "status": "dead", "incarnation": entry.incarnation}])
             log.info("SWIM: %s -> Dead (inc=%d)", node_id, entry.incarnation)
         # повторный mark_dead не сдвигает dead_since_ns
 
@@ -265,6 +221,7 @@ class MembershipTable:
         me.incarnation = observed_inc + 1
         me.status = Status.ALIVE
         me.dead_since_ns = None
+        self._emit_membership([{"node_id": self._self_id, "status": "alive", "incarnation": me.incarnation}])
         log.info("опровержение: своя инкарнация -> %d", me.incarnation)
         return True
 
@@ -302,3 +259,13 @@ class MembershipTable:
 
     def self_incarnation(self) -> int:
         return self._entries[self._self_id].incarnation
+
+    def _emit_membership(self, changes: list[dict]) -> None:
+        if not changes:
+            return
+        log_events.info(json.dumps({
+            "event": "membership_changed", "source": self._self_id,
+            "ts_ns": self._clock_ns(), "changes": changes,
+        }, ensure_ascii=False))
+        if self.on_membership_change is not None:
+            self.on_membership_change()

@@ -5,9 +5,13 @@ import logging
 from typing import Any, Optional, Protocol
 
 from .transport import Transport, TransportError
+try:
+    from .services.rate_limiter.request_version import RequestVersion
+except ImportError:  # TEMP: PR 18 ещё не смержен убрать на мерже
+    RequestVersion = None
 
 log = logging.getLogger(__name__)
-admission_log = logging.getLogger("admission")
+log_events = logging.getLogger("events")
 
 
 class LimitDecision(Protocol):
@@ -15,12 +19,12 @@ class LimitDecision(Protocol):
     n: int
     q: int
     admitted_at_ns: Optional[int]
+    reason: Optional[str]
 
 
 class Limiter(Protocol):
 
-    def allow(self, user_id: str) -> LimitDecision: ...
-
+    def allow(self, user_id: str, version: RequestVersion) -> LimitDecision: ...
 
 class NodeHandler:
     def __init__(self, table, limiter: Limiter, transport: Transport, *,
@@ -40,20 +44,29 @@ class NodeHandler:
         request_id = headers.get("x-request-id", "")
 
         if not self._table.self_ready():
-            return 503, {"error": "node in quarantine"}
+            return 503, {"error": "startup hold"}
 
-        decision = self._limiter.allow(user_id)
+        if RequestVersion is not None:
+            gen = headers.get("x-node-generation")
+            issued = headers.get("x-node-issued-at-ns")
+            try:
+                version = RequestVersion(generation=int(gen), issued_at_ns=int(issued))
+            except (TypeError, ValueError):
+                return 503, {"error": "invalid version"}
+            decision = self._limiter.allow(user_id, version)
+        else:  # TEMP: старый лимитер убрать на мерже
+            decision = self._limiter.allow(user_id)
+
         if not decision.allowed:
+            if getattr(decision, "reason", None) == "invalid_version":
+                return 503, {"error": "invalid version"}
             return 429, {"error": "quota exhausted"}
-        admission_log.info(json.dumps({
-            "event": "admission",
-            "ts": decision.admitted_at_ns,
-            "request_id": request_id,
-            "user_id": user_id,
-            "node_id": self._self_id,
-            "n": decision.n,
-            "q": decision.q,
-        }, ensure_ascii=False))
+
+        log_events.info(json.dumps({
+            "event": "admission", "source": self._self_id,
+            "ts_ns": decision.admitted_at_ns, "user_id": user_id,
+            "request_id": headers.get("x-request-id", ""),
+            "n": decision.n, "q": decision.q}, ensure_ascii=False))
 
         fwd_headers = {"X-Request-Id": request_id}
         req_ctype = headers.get("content-type")

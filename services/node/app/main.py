@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 from collections import defaultdict, deque
+import inspect
 
 from .clock import clock_ns, wall_ms
 from .config import NodeConfig
@@ -16,6 +17,7 @@ from .services.rate_limiter.quota_calculator import QuotaCalculator
 from .services.rate_limiter.rate_limiter import RateLimiter
 from .services.rate_limiter.window_store import WindowStore
 from .services.membership.detector import FailureDetector
+from .generation import next_generation
 
 logging.basicConfig(
     level=logging.INFO,
@@ -23,14 +25,14 @@ logging.basicConfig(
 )
 log = logging.getLogger("app")
 
-admission_log = logging.getLogger("admission")
-admission_log.propagate = False
-_adm_handler = logging.StreamHandler(sys.stdout)
-_adm_handler.setFormatter(logging.Formatter("%(message)s"))
-admission_log.addHandler(_adm_handler)
-admission_log.setLevel(logging.INFO)
+log_events = logging.getLogger("events")
+log_events.propagate = False
+_ev = logging.StreamHandler(sys.stdout)
+_ev.setFormatter(logging.Formatter("%(message)s"))
+log_events.addHandler(_ev)
+log_events.setLevel(logging.INFO)
 
-def build_limiter(cfg: NodeConfig, table: MembershipTable):
+def build_limiter(cfg: NodeConfig, table: MembershipTable, generation: int = 0):
     window_ns = cfg.window_ns
     store = WindowStore(
         window_ns=window_ns,
@@ -43,7 +45,15 @@ def build_limiter(cfg: NodeConfig, table: MembershipTable):
         membership_reader=table.read_membership,
         hold_ns=cfg.hold_ns,
     )
-    limiter = RateLimiter(store=store, quota_calculator=quota_calculator, clock_ns=clock_ns)
+    # TEMP: детект нового конструктора убрать на мерже, оставить прямые kwargs
+    extra = {}
+    params = inspect.signature(RateLimiter.__init__).parameters
+    if "generation" in params:
+        extra["generation"] = generation
+    if "tau_ns" in params:
+        extra["tau_ns"] = cfg.tau_ns
+    limiter = RateLimiter(store=store, quota_calculator=quota_calculator,
+                          clock_ns=clock_ns, **extra)
     log.info("лимитер: L=%d, n_0=%d, окно %.1fс", cfg.L, cfg.n0, cfg.T_s)
     return limiter, store
 
@@ -62,6 +72,12 @@ async def _evictor(store, interval_s: float) -> None:
             log.debug("evict_idle: удалено %d простаивающих окон", removed)
 
 
+async def _hold_timer(notify, hold_ns: int) -> None:
+    while True:
+        await asyncio.sleep(hold_ns / 1_000_000_000)
+        notify()
+
+
 def _make_gossip_route(gossip: GossipService):
     async def route(raw: bytes, headers: dict):
         try:
@@ -72,10 +88,20 @@ def _make_gossip_route(gossip: GossipService):
     return route
 
 
+def _log_init(cfg, table, generation, limiter):
+    n, q = limiter.quota_calculator.quota_ns(clock_ns())
+    log_events.info(json.dumps({
+        "event": "init", "source": cfg.self_id, "ts_ns": clock_ns(),
+        "started_at_ns": table.started_at_ns, "generation": generation,
+        "n": n, "q": q,
+        "table": [{"node_id": e.node_id, "status": e.status.name.lower(),
+                   "incarnation": e.incarnation} for e in table.snapshot()],
+    }, ensure_ascii=False))
 
 
 async def main() -> None:
     cfg = NodeConfig.load()      # M4: общий config/cluster.json через CONFIG_PATH, NODE_ID из env
+    generation = next_generation(cfg.generation_path)
 
     table = MembershipTable(
         self_id=cfg.self_id,
@@ -84,10 +110,11 @@ async def main() -> None:
         wall_ms=wall_ms,
         t_start_s=cfg.t_start_s,
         pause_gap_s=cfg.pause_gap_s,
+        protect_s=cfg.T_s,
     )
     table.init_from_config()
 
-    limiter, store = build_limiter(cfg, table)
+    limiter, store = build_limiter(cfg, table, generation)
 
     transport = Transport(host=cfg.host, port=cfg.port,
                           default_timeout_s=cfg.gossip_timeout_s)
@@ -99,6 +126,8 @@ async def main() -> None:
         g_s=cfg.g_s, f=cfg.f,
         gossip_timeout_s=cfg.gossip_timeout_s,
         t_reprobe_s=cfg.T_reprobe_s,
+        generation=generation,
+        clock_ns=clock_ns,
     )
     detector = FailureDetector(
         table, transport, gossip,
@@ -125,6 +154,15 @@ async def main() -> None:
 
     log.info("узел %s запущен: узлов=%d, L=%d, T=%.1fс, T_start=%.1fс",
              cfg.self_id, cfg.n0, cfg.L, cfg.T_s, cfg.t_start_s)
+    _log_init(cfg, table, generation, limiter)
+    observer = None   # TODO: наблюдатель квоты подставить когда егор даст интерфейс
+
+    def notify() -> None:
+        if observer is not None:
+            observer.observe(clock_ns())
+
+    table.on_membership_change = notify
+
 
     server = asyncio.create_task(transport.start())
     background = [
@@ -133,6 +171,7 @@ async def main() -> None:
         asyncio.create_task(_ticker(table, cfg.sweep_interval_s)),
         asyncio.create_task(detector.run()),
         asyncio.create_task(detector.watch()),
+        asyncio.create_task(_hold_timer(notify, cfg.hold_ns)),
     ]
     if store is not None:
         background.append(

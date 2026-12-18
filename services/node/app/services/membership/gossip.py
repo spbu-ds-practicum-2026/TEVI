@@ -1,22 +1,10 @@
-"""GossipService периодический обмен таблицей узлов и приём gossip
-
-ДЕМО версия работает без FailureDetector
-статусы ставит только детектор, поэтому в демо все узлы остаются живыми
-reprobe_run и push_self заглушки этапа 2
-
-MembershipTable (что зовём)
-table.snapshot()        -> список записей (dict или dataclass)
-table.merge(list[dict]) -> None
-table.alive_ids()       -> list[node_id] без себя
-table.apply_hints(is_in_active: bool, continuously_live: bool) -> None
-table.on_distributor_unreachable() -> None
-"""
 from __future__ import annotations
 
 import asyncio
 import logging
 import random
-from typing import Any, Optional
+import time
+from typing import Any, Optional, Callable
 
 from ...transport import Transport, TransportError
 from .membership_table import Status
@@ -87,6 +75,8 @@ class GossipService:
         f: int = 2,                     # число случайных адресатов узлов
         gossip_timeout_s: float = 0.5,
         t_reprobe_s: float = 5.0,       # понадобится на этапе 2
+        generation: int = 0,
+        clock_ns: Optional[Callable[[], int]] = None,
     ) -> None:
         self._table = table
         self._transport = transport
@@ -98,6 +88,9 @@ class GossipService:
         self._timeout = gossip_timeout_s
         self._t_reprobe = t_reprobe_s
         self._reprobe_cursor = 0        # этап 2
+        self._generation = generation
+        self._clock = clock_ns or time.monotonic_ns
+        self._last_issued_ns = 0
 
     # --- приём вызывается транспортом на POST /internal/gossip ---
 
@@ -165,24 +158,15 @@ class GossipService:
 
     async def _send_to_distributor(self, snapshot: list[dict]) -> None:
         try:
-            resp = await self._transport.post(
+            await self._transport.post(
                 self._distributor,
                 GOSSIP_PATH,
-                {"sender": self._self_id, "table": snapshot},
+                {"sender": self._self_id, "table": snapshot,
+                 "version": self.make_version()},
                 timeout_s=self._timeout,
             )
         except TransportError as exc:
             log.debug("distributor unreachable: %s", exc)
-            self._table.on_distributor_unreachable()
-            return
-
-        # распределитель присылает table: [] только флаги маршрутизации
-        if "is_in_active" not in resp or "continuously_live" not in resp:
-            log.warning("distributor response without hints: %s", resp)
-            return
-        self._table.apply_hints(
-            bool(resp["is_in_active"]), bool(resp["continuously_live"])
-        )
 
     # --- этап 2 зависит от FailureDetector ---
 
@@ -223,3 +207,11 @@ class GossipService:
             tasks.append(self._send_to_distributor(snapshot))
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+
+    def make_version(self) -> dict:
+        now = self._clock()
+        while now <= self._last_issued_ns:   # следующий фактический отсчёт, не в будущее
+            now = self._clock()
+        self._last_issued_ns = now
+        return {"generation": self._generation, "issued_at_ns": now}
