@@ -90,13 +90,12 @@ class GossipService:
         self._reprobe_cursor = 0        # этап 2
         self._generation = generation
         self._clock = clock_ns or time.monotonic_ns
-        self._last_issued_ns = 0
+        self._last_issued_ns = -1
 
     # --- приём вызывается транспортом на POST /internal/gossip ---
 
     async def on_gossip(self, payload: dict) -> dict:
-        """принимаем от любого отправителя, включая тех, кого считаем мёртвыми,
-        и в собственном карантине, гейт по ready стоит только на /internal/check"""
+        """Принимаем gossip даже от узлов, которые считаем мёртвыми."""
         remote = _normalize(payload.get("table"))
         if remote:
             self._table.merge(remote)
@@ -109,24 +108,28 @@ class GossipService:
     async def run(self) -> None:
         '''Бесконечный цикл раз в g работает и когда мы сами Suspect'''
         while True:
+            started_ns = self._clock()
             try:
                 await self._round()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("gossip round failed")
-            await asyncio.sleep(self._g)
+            elapsed_s = (self._clock() - started_ns) / 1_000_000_000
+            await asyncio.sleep(max(0.0, self._g - elapsed_s))
 
     async def _round(self) -> None:
-        snapshot = self._snapshot()  # один снимок на раунд
-        tasks = [
-            self._send_to_node(node_id, snapshot)
-            for node_id in self._pick_targets()
-        ]
-        if self._distributor:
-            tasks.append(self._send_to_distributor(snapshot))
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await self._broadcast(self._pick_targets())
+
+    async def _broadcast(self, targets: list[str]) -> None:
+        version = self.make_version() if self._distributor else None
+        snapshot = self._snapshot()
+        if version is not None:
+            await self._send_to_distributor(snapshot, version)
+        await asyncio.gather(
+            *(self._send_to_node(node_id, snapshot) for node_id in targets),
+            return_exceptions=True,
+        )
 
     def _pick_targets(self) -> list[str]:
         alive = [n for n in self._table.alive_ids() if n in self._nodes]
@@ -156,13 +159,13 @@ class GossipService:
         if remote:
             self._table.merge(remote)
 
-    async def _send_to_distributor(self, snapshot: list[dict]) -> None:
+    async def _send_to_distributor(self, snapshot: list[dict], version: dict) -> None:
         try:
             await self._transport.post(
                 self._distributor,
                 GOSSIP_PATH,
                 {"sender": self._self_id, "table": snapshot,
-                 "version": self.make_version()},
+                 "version": version},
                 timeout_s=self._timeout,
             )
         except TransportError as exc:
@@ -200,14 +203,8 @@ class GossipService:
         await self._send_to_node(target, snapshot)
 
     async def push_self(self) -> None:
-        snapshot = self._snapshot()
-        tasks = [self._send_to_node(nid, snapshot)
-                 for nid in self._table.alive_ids() if nid in self._nodes]
-        if self._distributor:
-            tasks.append(self._send_to_distributor(snapshot))
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-
+        targets = [nid for nid in self._table.alive_ids() if nid in self._nodes]
+        await self._broadcast(targets)
 
     def make_version(self) -> dict:
         now = self._clock()

@@ -162,14 +162,6 @@ class MembershipTable:
         self._check_pause(now)
         return not self.protective_active(now)
 
-    # --- hints распределителя только по переходам ---
-
-    def apply_hints(self, is_in_active: bool, continuously_live: bool) -> None:
-        return
-
-    def on_distributor_unreachable(self) -> None:
-        return
-
     def incarnation_of(self, node_id: str) -> int:
         e = self._entries.get(node_id)
         return e.incarnation if e else 0

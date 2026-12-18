@@ -5,7 +5,6 @@ import asyncio
 import json
 import logging
 from collections import defaultdict, deque
-import inspect
 
 from .clock import clock_ns, wall_ms
 from .config import NodeConfig
@@ -14,6 +13,7 @@ from .transport import Transport
 from .services.membership.gossip import GossipService
 from .services.membership.membership_table import MembershipTable
 from .services.rate_limiter.quota_calculator import QuotaCalculator
+from .services.rate_limiter.quota_observer import QuotaObserver
 from .services.rate_limiter.rate_limiter import RateLimiter
 from .services.rate_limiter.window_store import WindowStore
 from .services.membership.detector import FailureDetector
@@ -32,7 +32,7 @@ _ev.setFormatter(logging.Formatter("%(message)s"))
 log_events.addHandler(_ev)
 log_events.setLevel(logging.INFO)
 
-def build_limiter(cfg: NodeConfig, table: MembershipTable, generation: int = 0):
+def build_limiter(cfg: NodeConfig, table: MembershipTable, generation: int):
     window_ns = cfg.window_ns
     store = WindowStore(
         window_ns=window_ns,
@@ -45,22 +45,24 @@ def build_limiter(cfg: NodeConfig, table: MembershipTable, generation: int = 0):
         membership_reader=table.read_membership,
         hold_ns=cfg.hold_ns,
     )
-    # TEMP: детект нового конструктора убрать на мерже, оставить прямые kwargs
-    extra = {}
-    params = inspect.signature(RateLimiter.__init__).parameters
-    if "generation" in params:
-        extra["generation"] = generation
-    if "tau_ns" in params:
-        extra["tau_ns"] = cfg.tau_ns
-    limiter = RateLimiter(store=store, quota_calculator=quota_calculator,
-                          clock_ns=clock_ns, **extra)
+    limiter = RateLimiter(
+        store=store, quota_calculator=quota_calculator, clock_ns=clock_ns,
+        generation=generation, tau_ns=cfg.tau_ns,
+    )
+    observer = QuotaObserver(
+        quota_calculator, source=cfg.self_id,
+        emit=lambda event: log_events.info(json.dumps(event, ensure_ascii=False)),
+    )
+    observer.observe(clock_ns())
+    table.on_membership_change = lambda: observer.observe(clock_ns())
     log.info("лимитер: L=%d, n_0=%d, окно %.1fс", cfg.L, cfg.n0, cfg.T_s)
-    return limiter, store
+    return limiter, store, observer
 
 
-async def _ticker(table: MembershipTable, interval_s: float) -> None:
+async def _ticker(table: MembershipTable, observer: QuotaObserver, interval_s: float) -> None:
     while True:
         table.sweep()
+        observer.observe(clock_ns())
         await asyncio.sleep(interval_s)
 
 
@@ -70,12 +72,6 @@ async def _evictor(store, interval_s: float) -> None:
         removed = store.evict_idle(clock_ns())
         if removed:
             log.debug("evict_idle: удалено %d простаивающих окон", removed)
-
-
-async def _hold_timer(notify, hold_ns: int) -> None:
-    while True:
-        await asyncio.sleep(hold_ns / 1_000_000_000)
-        notify()
 
 
 def _make_gossip_route(gossip: GossipService):
@@ -114,7 +110,7 @@ async def main() -> None:
     )
     table.init_from_config()
 
-    limiter, store = build_limiter(cfg, table, generation)
+    limiter, store, observer = build_limiter(cfg, table, generation)
 
     transport = Transport(host=cfg.host, port=cfg.port,
                           default_timeout_s=cfg.gossip_timeout_s)
@@ -142,7 +138,7 @@ async def main() -> None:
     transport.register("/internal/ping", detector.on_ping)
     transport.register("/internal/ping-req", detector.on_ping_req)
     handler = NodeHandler(
-        table, limiter, transport,
+        table, limiter, transport, observer=observer,
         self_id=cfg.self_id,
         target_addr=cfg.target_addr,
         handle_timeout_s=cfg.t_handle_s,
@@ -155,23 +151,14 @@ async def main() -> None:
     log.info("узел %s запущен: узлов=%d, L=%d, T=%.1fс, T_start=%.1fс",
              cfg.self_id, cfg.n0, cfg.L, cfg.T_s, cfg.t_start_s)
     _log_init(cfg, table, generation, limiter)
-    observer = None   # TODO: наблюдатель квоты подставить когда егор даст интерфейс
-
-    def notify() -> None:
-        if observer is not None:
-            observer.observe(clock_ns())
-
-    table.on_membership_change = notify
-
 
     server = asyncio.create_task(transport.start())
     background = [
         asyncio.create_task(gossip.run()),
         asyncio.create_task(gossip.reprobe_run()),
-        asyncio.create_task(_ticker(table, cfg.sweep_interval_s)),
+        asyncio.create_task(_ticker(table, observer, cfg.sweep_interval_s)),
         asyncio.create_task(detector.run()),
         asyncio.create_task(detector.watch()),
-        asyncio.create_task(_hold_timer(notify, cfg.hold_ns)),
     ]
     if store is not None:
         background.append(

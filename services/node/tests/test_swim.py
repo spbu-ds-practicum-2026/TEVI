@@ -287,8 +287,7 @@ def test_version_only_to_distributor():
     g = GossipService(table, tr, self_id="n1", nodes=NODES,
                       distributor_addr="dist:8080", generation=3,
                       clock_ns=TickingClock())
-    asyncio.run(g._send_to_distributor(g._snapshot()))
-    asyncio.run(g._send_to_node("n2", g._snapshot()))
+    asyncio.run(g.push_self())
     dist = [p for a, path, p in tr.sent if a == "dist:8080"][0]
     node = [p for a, path, p in tr.sent if a == "n2:8080"][0]
     assert dist["version"]["generation"] == 3

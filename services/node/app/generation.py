@@ -2,10 +2,12 @@ from __future__ import annotations
 import os, tempfile
 
 def next_generation(path: str) -> int:
-    cur = 0
     try:
         with open(path, encoding="utf-8") as fh:
-            cur = int(fh.read().strip() or 0)
+            value = fh.read().strip()
+            if not value.isascii() or not value.isdecimal():
+                raise ValueError("ожидалось неотрицательное целое число")
+            cur = int(value)
     except FileNotFoundError:
         cur = 0
     except (ValueError, OSError) as exc:

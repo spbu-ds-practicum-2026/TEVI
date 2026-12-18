@@ -13,8 +13,6 @@ x-node: &node
   build:
     context: .
     dockerfile: node/Dockerfile
-  volumes:
-    - ./config/cluster.json:/app/config/cluster.json:ro
   networks:
     - cluster
   depends_on:
@@ -47,6 +45,7 @@ services:
       <<: *node-env
       NODE_ID: n1
     volumes:
+      - ./config/cluster.json:/app/config/cluster.json:ro
       - node1-data:/data
 
   node2:
@@ -55,6 +54,7 @@ services:
       <<: *node-env
       NODE_ID: n2
     volumes:
+      - ./config/cluster.json:/app/config/cluster.json:ro
       - node2-data:/data
 
   node3:
@@ -63,6 +63,7 @@ services:
       <<: *node-env
       NODE_ID: n3
     volumes:
+      - ./config/cluster.json:/app/config/cluster.json:ro
       - node3-data:/data
 
   node4:
@@ -71,6 +72,7 @@ services:
       <<: *node-env
       NODE_ID: n4
     volumes:
+      - ./config/cluster.json:/app/config/cluster.json:ro
       - node4-data:/data
 
   target:

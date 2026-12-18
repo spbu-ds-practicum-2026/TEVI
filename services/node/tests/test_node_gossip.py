@@ -1,6 +1,8 @@
 import asyncio
 from unittest.mock import AsyncMock, Mock
 
+import pytest
+
 from app.services.membership.gossip import GossipService
 from app.services.membership.membership_table import MembershipTable
 from app.transport import TransportError
@@ -69,8 +71,7 @@ def test_gossip_round_merges_peer_reply_and_versions_distributor_message():
     assert payload["sender"] == "n1" and payload["table"] == []
     assert payload["version"]["generation"] == 4
     assert isinstance(payload["version"]["issued_at_ns"], int)
-    assert table.merge.call_count == 1
-    table.apply_hints.assert_not_called()
+    table.merge.assert_called_once_with([PEER])
 
 
 def test_failed_gossip_keeps_membership_untouched():
@@ -87,4 +88,63 @@ def test_failed_gossip_keeps_membership_untouched():
     assert transport.post.await_count == 2
     table.merge.assert_not_called()
     table.mark_suspect.assert_not_called()
-    table.on_distributor_unreachable.assert_not_called()
+    assert transport.post.await_args_list[0].args[0] == "dist:8080"
+
+
+@pytest.mark.parametrize("method", ["_round", "push_self"])
+@pytest.mark.parametrize("offline", [False, True])
+def test_version_and_snapshot_precede_distributor_then_peers(method, offline):
+    order = []
+    table = Mock(spec=MembershipTable)
+    table.alive_ids.return_value = ["n2"]
+    table.snapshot.side_effect = lambda: order.append("snapshot") or [PEER]
+
+    async def post(addr, path, payload, *, timeout_s):
+        order.append(addr)
+        assert payload["table"] == [PEER]
+        if addr == "dist":
+            assert payload["version"] == {"generation": 7, "issued_at_ns": 10}
+            await asyncio.sleep(0)
+            order.append("distributor finished")
+            if offline:
+                raise TransportError(addr, path, "offline")
+            return {"table": [{**PEER, "incarnation": 999}]}
+        assert "version" not in payload
+        return {"table": [PEER]}
+
+    transport = Mock(post=AsyncMock(side_effect=post))
+    service = GossipService(
+        table, transport, self_id="n1", nodes=NODES, distributor_addr="dist",
+        generation=7, clock_ns=lambda: order.append("clock") or 10,
+    )
+    asyncio.run(getattr(service, method)())
+    assert order == ["clock", "snapshot", "dist", "distributor finished", NODES["n2"]]
+    table.merge.assert_called_once_with([PEER])
+
+
+def test_version_waits_for_next_actual_clock_reading():
+    ticks = iter([0, 0, 5])
+    service = GossipService(Mock(), Mock(), self_id="n1", nodes=NODES, clock_ns=ticks.__next__)
+    assert service.make_version()["issued_at_ns"] == 0
+    assert service.make_version()["issued_at_ns"] == 5
+
+
+def test_period_accounts_for_round_duration_without_backlog(monkeypatch):
+    ticks = iter([0, 200_000_000, 500_000_000, 1_700_000_000, 1_700_000_000, 1_800_000_000])
+    service = GossipService(Mock(), Mock(), self_id="n1", nodes=NODES,
+                            g_s=0.5, clock_ns=ticks.__next__)
+    calls = []
+
+    async def run_round():
+        calls.append("round")
+
+    async def sleep(delay):
+        calls.append(delay)
+        if len(calls) == 6:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(service, "_round", run_round)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(service.run())
+    assert calls == ["round", 0.3, "round", 0.0, "round", 0.4]

@@ -69,14 +69,6 @@ def test_pause_does_not_restart_protective_hold(cluster):
     now[0] = 4 * SECOND            # разрыв тиков
     assert table.self_ready()      # выдержка не перезапускается
 
-def test_hints_do_not_affect_readiness(cluster):
-    table, now = cluster
-    table.apply_hints(is_in_active=False, continuously_live=True)
-    now[0] = 2 * SECOND
-    assert table.self_ready()
-    table.apply_hints(is_in_active=True, continuously_live=False)
-    assert table.self_ready()
-
 def test_membership_changed_one_event_per_merge(caplog):
     now = [0]
     table = MembershipTable(
