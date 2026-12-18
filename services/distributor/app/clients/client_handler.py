@@ -3,7 +3,9 @@ from itertools import count
 from fastapi import Request, Response
 
 from ..config import Config
-from ..services.liveness_view import LivenessView
+from ..events import log_event
+from ..services.arbiter import Arbiter
+from ..services.node_registry import NodeRegistry
 from ..services.round_robin_balancer import RoundRobinBalancer
 from ..services.upstream_client import UpstreamClient
 from ..services.upstream_errors import UpstreamConnectionError, UpstreamError, UpstreamTimeoutError
@@ -13,12 +15,14 @@ class ClientHandler:
     def __init__(
         self,
         config: Config,
-        liveness_view: LivenessView,
+        arbiter: Arbiter,
+        registry: NodeRegistry,
         balancer: RoundRobinBalancer,
         upstream_client: UpstreamClient,
     ) -> None:
         self._config = config
-        self._liveness_view = liveness_view
+        self._arbiter = arbiter
+        self._registry = registry
         self._balancer = balancer
         self._upstream_client = upstream_client
         self._request_ids = count(1)
@@ -34,25 +38,38 @@ class ClientHandler:
         elif not request_id:
             return Response(status_code=400)
 
+        request_content_type = request.headers.get("Content-Type")
         body = await request.body()
-        attempted_nodes: set[str] = set()
-        for _ in range(self._config.r_max + 1):
+        excluded_nodes: set[str] = set()
+        attempt = 0
+        while attempt <= self._config.r_max:
             candidates = [
-                node_id for node_id in self._liveness_view.live_nodes()
-                if node_id not in attempted_nodes
+                node_id for node_id in self._arbiter.get_routable_ids()
+                if node_id not in excluded_nodes
             ]
             node_id = self._balancer.pick(user_id, candidates)
             if node_id is None:
                 return Response(status_code=503)
 
+            excluded_nodes.add(node_id)
+            version = self._registry.get_version(node_id)
+            if version is None:
+                continue
+
             node_addr = self._config.nodes[node_id]
-            attempted_nodes.add(node_id)
+            attempt += 1
+            log_event(
+                "forward_attempt", user_id=user_id, request_id=request_id,
+                node_id=node_id, attempt=attempt,
+            )
             try:
                 upstream_response = await self._upstream_client.check(
                     node_addr=node_addr,
                     user_id=user_id,
                     request_id=request_id,
                     body=body,
+                    version=version,
+                    content_type=request_content_type,
                 )
             except (UpstreamTimeoutError, UpstreamConnectionError):
                 continue
