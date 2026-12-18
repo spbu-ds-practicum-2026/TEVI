@@ -1,7 +1,7 @@
 # Узел TEVI
 
-Для запуска требуется реализация `RateLimiter`, `RequestVersion` и `QuotaObserver`
-из [PR №18](https://github.com/spbu-ds-practicum-2026/TEVI/pull/18).
+[Запуск стенда и испытаний](../../README.md)
+
 Узел читает `NODE_ID` и общий файл конфигурации по пути `CONFIG_PATH`.
 В Docker Compose каждый узел получает конфигурацию только для чтения
 и собственный постоянный том `/data`.
@@ -52,7 +52,7 @@ Suspect и узлы, пробывшие в Dead не дольше `T_hold = T + 
 
 ## Тесты
 
-Из каталога узла после установки зависимостей из `requirements.txt` и интеграции PR №18:
+Из каталога узла после установки зависимостей из `requirements.txt` выполните команду.
 
 ```sh
 python -m pytest -q tests
