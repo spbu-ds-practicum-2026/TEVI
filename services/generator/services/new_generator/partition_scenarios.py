@@ -85,6 +85,8 @@ class NetworkPartitionScenario(Scenario):
                          [self.members, self.quota, self.active, self.routing, self.quarantine, self.limits])
 
     def process_result(self, result: RequestResult) -> None:
+        if self.routing.verbose:
+            print(f"[RECV] user={result.user_id} request={result.request_id} status={result.status}")
         if result.user_id == self.user and result.status == 200:
             self.successes.add(result.request_id)
 
@@ -152,6 +154,9 @@ class NetworkPartitionScenario(Scenario):
         print("[PASS] Пересылок в неактивную группу не было")
         return selected
 
+    def _check_final_history(self) -> None:
+        self._check_history()
+
     @abstractmethod
     async def _split(self) -> None:
         """Exercise scenario-specific intermediate topologies."""
@@ -173,7 +178,7 @@ class NetworkPartitionScenario(Scenario):
         finally:
             await self.network.restore()
         await self.finish_observations()
-        self._check_history()
+        self._check_final_history()
         if not self._stable(full, full):
             raise AssertionError("После дочитывания журналов полная связность не подтверждена")
         print("=== Результаты ===")
@@ -203,9 +208,59 @@ class ScenarioT06(NetworkPartitionScenario):
         isolated = pair - chosen
         offset = len(self.routing.history)
         attempts = len(self.routing.attempts)
-        await self._stage([triple, isolated], [triple])
+        self.retained, = chosen
+        history = self.quarantine.history
+        before = {node: len(history[node]) for node in triple}
+        self.routing.verbose = True
+        try:
+            await self._stage([triple, isolated], [triple])
+        finally:
+            self.routing.verbose = False
         for change in self.routing.history[offset:]:
             if not chosen <= set(change["routable_ids"]):
                 raise AssertionError(f"Потеря маршрутизации через {chosen} при расширении группы")
         if any(e["node_id"] in isolated for e in self.routing.attempts[attempts:]):
             raise AssertionError(f"Пересылка изолированному узлу {isolated}")
+
+        if len(history[self.retained]) != before[self.retained]:
+            raise AssertionError(f"Повторный карантин {self.retained} при расширении группы")
+        # Freeze only stage 3 intervals. Late admissions are matched by event
+        # time, independently of when their log lines and responses arrive.
+        self.windows: list[tuple[int, int]] = []
+        for node in sorted(inactive):
+            periods = history[node][before[node]:]
+            if not periods or periods[-1].reason != "expired":
+                raise AssertionError(f"{node}: не подтверждён карантин при присоединении к тройке")
+            for period in periods:
+                if period.end_ns is None:
+                    raise AssertionError(f"{node}: карантин ещё не завершён")
+                self.windows.append((period.start_ns, period.end_ns))
+        self.stage_count = self._successful_admissions()
+        if self.stage_count:
+            self._report_availability(self.stage_count)
+        else:
+            print(f"[AVAILABILITY] {self.retained}: ожидаем дочитывания событий и ответов")
+        print(f"[PASS] Повторного карантина {self.retained} не было")
+
+    def _successful_admissions(self) -> int:
+        # Overlapping quarantines must not double-count an admission.
+        return sum(
+            1 for event in self.admissions
+            if event["source"] == self.retained and event["request_id"] in self.successes
+            and any(start <= event["ts_ns"] < end for start, end in self.windows)
+        )
+
+    def _report_availability(self, count: int) -> None:
+        print(f"[AVAILABILITY] {self.retained}: {count} успешных допусков во время карантина новых участников")
+        print("[PASS] Сохраняющийся узел продолжал обслуживать запросы")
+
+    def _check_final_history(self) -> None:
+        super()._check_final_history()
+        count = self._successful_admissions()
+        if not count:
+            raise AssertionError(
+                f"Т06, этап 3: у {self.retained} нет допусков с HTTP 200 во время "
+                f"карантина новых участников, интервалы [начало, конец) в нс: {self.windows}"
+            )
+        if count != self.stage_count:
+            self._report_availability(count)

@@ -1,13 +1,17 @@
 import asyncio
 import json
 import unittest
+from contextlib import redirect_stdout
+from datetime import datetime
+from io import StringIO
 from unittest.mock import AsyncMock, patch
 
 from ... import network_partition
+from ...generator import RequestResult
 from ...network_partition import NetworkPartition
 from ...partition_scenarios import ScenarioT06, check_continuity, check_quarantines
 from ..checkers import (
-    ActiveGroupChecker, MembershipChecker, QuarantineChecker, QuotaChecker, RoutingChecker,
+    ActiveGroupChecker, MembershipChecker, Quarantine, QuarantineChecker, QuotaChecker, RoutingChecker,
     check_group_hold,
 )
 
@@ -199,9 +203,99 @@ class TopologyTests(unittest.IsolatedAsyncioTestCase):
                 self.addAsyncCleanup(scenario.generator.close)
                 chosen = {winner}
                 triple = chosen | (NODES - pair)
-                scenario._stage = AsyncMock(side_effect=[pair, chosen, triple])
-                await scenario._split()
+                async def stage(groups, eligible):
+                    if triple in groups:
+                        for node in NODES - pair:
+                            scenario.quarantine.history[node].append(Quarantine(10, 20, 20, "expired"))
+                        return triple
+                    return pair if groups == PAIRS else chosen
+
+                scenario._stage = AsyncMock(side_effect=stage)
+                with redirect_stdout(StringIO()):
+                    await scenario._split()
+                self.assertEqual(scenario.retained, winner)
                 _, second, third = scenario._stage.await_args_list
                 self.assertEqual(second.args[0][-1], NODES - pair)
                 self.assertIn(chosen, second.args[1])
                 self.assertEqual(third.args, ([triple, pair - chosen], [triple]))
+
+
+class AvailabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.scenario = ScenarioT06(dict(n0=4, nodes=NODES, T=5, T_grace=8, L=100),
+                                    AsyncMock(), "http://localhost/v1/check", ())
+        self.addAsyncCleanup(self.scenario.generator.close)
+        self.scenario._stage = AsyncMock(side_effect=self.stage)
+        self.output = StringIO()
+        self.enterContext(redirect_stdout(self.output))
+
+    def result(self, request, status=200):
+        self.scenario.process_result(RequestResult(datetime.now(), "1", request, status))
+
+    def admit(self, ts, request, source="n3"):
+        self.scenario.process_event(dict(event="admission", source=source, user_id="1",
+                                         request_id=request, ts_ns=ts))
+
+    async def stage(self, groups, eligible):
+        scenario = self.scenario
+        if groups == PAIRS:
+            self.assertFalse(scenario.routing.verbose)
+            return {"n3", "n4"}
+        if len(groups) == 3:
+            self.assertFalse(scenario.routing.verbose)
+            return {"n3"}
+        self.assertTrue(scenario.routing.verbose)
+        scenario.quarantine.history["n1"].append(Quarantine(10, 23, 23, "expired"))
+        scenario.quarantine.history["n2"].append(Quarantine(12, 25, 25, "expired"))
+        scenario.routing.process_event(event("forward_attempt", 14, node_id="n3",
+                                             user_id="1", request_id="101"))
+        self.result("101")
+        self.result("102", 429)
+        return {"n1", "n2", "n3"}
+
+    def final_check(self):
+        with patch.object(self.scenario, "_check_history"):
+            self.scenario._check_final_history()
+
+    async def test_overlapping_intervals_and_verbose_scope(self):
+        self.admit(14, "101")
+        self.admit(15, "102")
+        self.admit(16, "103", "n1")
+        self.result("103")
+        await self.scenario._split()
+        self.assertFalse(self.scenario.routing.verbose)
+        self.result("104")
+        self.final_check()
+        text = self.output.getvalue()
+        self.assertIn("[SEND] user=1 request=101 node=n3", text)
+        self.assertIn("[RECV] user=1 request=101 status=200", text)
+        self.assertIn("[RECV] user=1 request=102 status=429", text)
+        self.assertNotIn("request=103", text)
+        self.assertNotIn("request=104", text)
+        self.assertEqual(self.scenario.stage_count, 1)
+
+    async def test_after_expiration_is_not_enough(self):
+        self.scenario.quarantine.history["n1"].append(Quarantine(0, 9, 9, "expired"))
+        self.admit(5, "old")
+        self.result("old")
+        self.admit(25, "101")
+        await self.scenario._split()
+        self.admit(26, "later")
+        self.result("later")
+        with self.assertRaisesRegex(AssertionError, "n3.*HTTP 200"):
+            self.final_check()
+
+    async def test_late_admission_and_late_response(self):
+        self.admit(10, "pending")
+        await self.scenario._split()
+        self.assertEqual(self.scenario.stage_count, 0)
+        self.result("pending")
+        self.admit(24, "101")
+        self.final_check()
+        self.assertIn("[AVAILABILITY] n3: 2 ", self.output.getvalue())
+
+    async def test_verbose_off_on_error(self):
+        self.scenario._stage.side_effect = [{"n3", "n4"}, {"n3"}, RuntimeError("interrupted")]
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            await self.scenario._split()
+        self.assertFalse(self.scenario.routing.verbose)

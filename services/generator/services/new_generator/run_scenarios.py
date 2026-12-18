@@ -21,7 +21,7 @@ async def main() -> None:
         since=datetime.fromisoformat(os.environ["MIDDLEWARE_LOG_SINCE"]),
         project_name=os.environ["COMPOSE_PROJECT_NAME"],
     )
-    url = "http://127.0.0.1:8080/v1/check"
+    url = os.environ.get("TEVI_DISTRIBUTOR_URL", "http://127.0.0.1:8080/v1/check")
     if config["n0"] == 3:
         scenario = ScenarioT02(config, collector, url)
     else:
