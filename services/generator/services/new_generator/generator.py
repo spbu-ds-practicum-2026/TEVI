@@ -41,6 +41,8 @@ class Generator:
         self._on_result = on_result
         self._request_ids = count(1)
         self._users: dict[str, _User] = {}
+        self._failure: Exception | None = None
+        self._failed = asyncio.Event()
         self._close_task: asyncio.Task[None] | None = None
         self._client = httpx.AsyncClient(
             timeout=None,
@@ -60,6 +62,7 @@ class Generator:
         loop = asyncio.get_running_loop()
         stopping = asyncio.Event()
         task = loop.create_task(self._generate(user_id, stopping))
+        task.add_done_callback(self._observe_failure)
         self._users[user_id] = _User(stopping, task)
 
     async def stop(self, user_id: str | int) -> None:
@@ -78,12 +81,32 @@ class Generator:
             self._close_task = asyncio.create_task(self._close())
         await asyncio.shield(self._close_task)
 
+    async def wait_failure(self) -> Exception:
+        """Wait for an unexpected background error, including a failed callback."""
+        await self._failed.wait()
+        assert self._failure is not None
+        return self._failure
+
+    def _record_failure(self, error: Exception) -> None:
+        if self._failure is None:
+            self._failure = error
+            self._failed.set()
+
+    def _observe_failure(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and isinstance(error := task.exception(), Exception):
+            self._record_failure(error)
+
     @staticmethod
     async def _stop_users(users: tuple[_User, ...]) -> None:
         for user in users:
             user.stopping.set()
         if users:
-            await asyncio.gather(*(asyncio.shield(user.task) for user in users))
+            results = await asyncio.gather(
+                *(asyncio.shield(user.task) for user in users), return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
 
     async def _close(self) -> None:
         try:
@@ -98,6 +121,7 @@ class Generator:
                 request_id = str(next(self._request_ids))
                 task = asyncio.create_task(self._send(user_id, request_id))
                 pending.add(task)
+                task.add_done_callback(self._observe_failure)
                 task.add_done_callback(pending.discard)
 
                 try:
@@ -106,9 +130,11 @@ class Generator:
                 except TimeoutError:
                     pass
 
-            await asyncio.gather(*pending)
         finally:
-            del self._users[user_id]
+            try:
+                await asyncio.gather(*pending, return_exceptions=True)
+            finally:
+                del self._users[user_id]
 
     async def _send(self, user_id: str, request_id: str) -> None:
         headers = {"X-User-Id": user_id, "X-Request-Id": request_id}
@@ -126,4 +152,5 @@ class Generator:
         try:
             self._on_result(result)
         except Exception as error:
+            self._record_failure(error)
             asyncio.get_running_loop().call_exception_handler({"message": "Generator result callback failed", "exception": error})
