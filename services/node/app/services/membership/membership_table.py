@@ -58,6 +58,7 @@ class MembershipTable:
         self._pause_gap_ns = int(pause_gap_s * 1_000_000_000)
 
         self._entries: dict[str, NodeEntry] = {}
+        self._merge_changes: dict[str, NodeEntry] | None = None
         self._last_tick_ns = self._clock_ns()
         self._protect_ns = int(protect_s * 1_000_000_000)
         self._protect_until_ns: Optional[int] = None
@@ -97,8 +98,18 @@ class MembershipTable:
 
     def merge(self, remote: list[dict]) -> None:
         """remote — уже нормализованные словари из gossip._normalize."""
+        # refute_self вызывается синхронно из детектора во время слияния.
+        changes: dict[str, NodeEntry] = {}
+        self._merge_changes = changes
+        try:
+            self._merge_entries(remote)
+        finally:
+            self._merge_changes = None
+        if changes:
+            self._emit_membership(list(changes.values()))
+
+    def _merge_entries(self, remote: list[dict]) -> None:
         now = self._clock_ns()
-        changes: list[dict] = []
         for item in remote:
             node_id = item.get("node_id")
             entry = self._entries.get(node_id)
@@ -131,12 +142,9 @@ class MembershipTable:
                 entry.status = status
                 entry.ready = ready
                 entry.dead_since_ns = now if status == Status.DEAD else None
-                changes.append({"node_id": node_id,
-                                "status": status.name.lower(),
-                                "incarnation": inc})
+                self._record_change(entry)
             elif remote_key == local_key:
                 entry.ready = entry.ready or ready
-        self._emit_membership(changes)
 
     def _check_pause(self, now_ns: int) -> None:
         gap = now_ns - self._last_tick_ns
@@ -192,8 +200,7 @@ class MembershipTable:
         entry.status = Status.SUSPECT
         entry.dead_since_ns = None
         log.info("SWIM: %s -> Suspect (inc=%d)", node_id, entry.incarnation)
-        self._emit_membership([{"node_id": node_id, "status": "suspect",
-                                "incarnation": entry.incarnation}])
+        self._record_change(entry)
 
     def mark_dead(self, node_id: str) -> None:
         entry = self._entries.get(node_id)
@@ -202,7 +209,7 @@ class MembershipTable:
         if entry.status != Status.DEAD:
             entry.status = Status.DEAD
             entry.dead_since_ns = self._clock_ns()
-            self._emit_membership([{"node_id": node_id, "status": "dead", "incarnation": entry.incarnation}])
+            self._record_change(entry)
             log.info("SWIM: %s -> Dead (inc=%d)", node_id, entry.incarnation)
         # повторный mark_dead не сдвигает dead_since_ns
 
@@ -213,7 +220,7 @@ class MembershipTable:
         me.incarnation = observed_inc + 1
         me.status = Status.ALIVE
         me.dead_since_ns = None
-        self._emit_membership([{"node_id": self._self_id, "status": "alive", "incarnation": me.incarnation}])
+        self._record_change(me)
         log.info("опровержение: своя инкарнация -> %d", me.incarnation)
         return True
 
@@ -252,9 +259,17 @@ class MembershipTable:
     def self_incarnation(self) -> int:
         return self._entries[self._self_id].incarnation
 
-    def _emit_membership(self, changes: list[dict]) -> None:
-        if not changes:
-            return
+    def _record_change(self, entry: NodeEntry) -> None:
+        if self._merge_changes is not None:
+            self._merge_changes[entry.node_id] = entry
+        else:
+            self._emit_membership([entry])
+
+    def _emit_membership(self, entries: list[NodeEntry]) -> None:
+        changes = [
+            {"node_id": e.node_id, "status": e.status.name.lower(), "incarnation": e.incarnation}
+            for e in entries
+        ]
         log_events.info(json.dumps({
             "event": "membership_changed", "source": self._self_id,
             "ts_ns": self._clock_ns(), "changes": changes,

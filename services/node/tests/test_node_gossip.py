@@ -129,10 +129,14 @@ def test_version_waits_for_next_actual_clock_reading():
     assert service.make_version()["issued_at_ns"] == 5
 
 
-def test_period_accounts_for_round_duration_without_backlog(monkeypatch):
+@pytest.mark.parametrize("loop, round_method, expected", [
+    ("run", "_round", [0.3, 0.0, 0.4]),
+    ("reprobe_run", "_reprobe_round", [0.8, 0.0, 0.9]),
+])
+def test_period_accounts_for_round_duration_without_backlog(monkeypatch, loop, round_method, expected):
     ticks = iter([0, 200_000_000, 500_000_000, 1_700_000_000, 1_700_000_000, 1_800_000_000])
     service = GossipService(Mock(), Mock(), self_id="n1", nodes=NODES,
-                            g_s=0.5, clock_ns=ticks.__next__)
+                            g_s=0.5, t_reprobe_s=1.0, clock_ns=ticks.__next__)
     calls = []
 
     async def run_round():
@@ -143,8 +147,9 @@ def test_period_accounts_for_round_duration_without_backlog(monkeypatch):
         if len(calls) == 6:
             raise asyncio.CancelledError
 
-    monkeypatch.setattr(service, "_round", run_round)
+    monkeypatch.setattr(service, round_method, run_round)
     monkeypatch.setattr(asyncio, "sleep", sleep)
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(service.run())
-    assert calls == ["round", 0.3, "round", 0.0, "round", 0.4]
+        asyncio.run(getattr(service, loop)())
+    assert calls[::2] == ["round"] * 3
+    assert calls[1::2] == pytest.approx(expected)

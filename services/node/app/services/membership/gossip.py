@@ -185,13 +185,15 @@ class GossipService:
 
     async def reprobe_run(self) -> None:
         while True:
+            started_ns = self._clock()
             try:
                 await self._reprobe_round()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("reprobe round failed")
-            await asyncio.sleep(self._t_reprobe)
+            elapsed_s = (self._clock() - started_ns) / 1_000_000_000
+            await asyncio.sleep(max(0.0, self._t_reprobe - elapsed_s))
 
     async def _reprobe_round(self) -> None:
         target = self._pick_reprobe_target()
