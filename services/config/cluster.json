@@ -13,5 +13,7 @@
     "T_grace": 8,
     "T_view": 1.5,
     "t_req": 2,
-    "R_max": 2
+    "R_max": 2,
+    "tau": 2.5,
+    "generation_path": "/data/generation"
 }

@@ -2,6 +2,17 @@ import pytest
 
 from app.services.membership.membership_table import MembershipView, Status
 from app.services.rate_limiter.quota_calculator import QuotaCalculator
+import logging
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _events_propagate():
+    lg = logging.getLogger("events")
+    old = lg.propagate
+    lg.propagate = True
+    yield
+    lg.propagate = old
 
 
 @pytest.fixture

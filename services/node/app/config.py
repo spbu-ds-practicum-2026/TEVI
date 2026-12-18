@@ -36,6 +36,8 @@ class NodeConfig:
     k: int = 2
     T_susp_s: float = 3.0
     T_reprobe_s: float = 5.0
+    tau_s: float = 2.5
+    generation_path: str = "/data/generation"
 
     @property
     def n0(self) -> int:
@@ -48,6 +50,10 @@ class NodeConfig:
     @property
     def hold_ns(self) -> int:
         return int((self.T_s + self.T_grace_s) * 1_000_000_000)
+
+    @property
+    def tau_ns(self) -> int:
+        return int(self.tau_s * 1_000_000_000)
 
     @property
     def t_start_s(self) -> float:
@@ -87,12 +93,13 @@ class NodeConfig:
             k=int(data.get("k", 2)),
             T_susp_s=float(data.get("T_susp", 3.0)),
             T_reprobe_s=float(data.get("T_reprobe", 5.0)),
+            tau_s=float(data.get("tau", 2.5)),
+            generation_path=str(data.get("generation_path", "/data/generation")),
         )
         cfg.validate()
         return cfg
 
     def validate(self) -> None:
-        """M4: проверки на старте по списку ревьюера (см. A4 в ТР)."""
         if self.n0 < 1:
             raise ValueError("список nodes в конфиге пуст")
         if self.self_id not in self.nodes:
@@ -113,3 +120,5 @@ class NodeConfig:
         if self.t_req_s is not None and self.t_req_s <= self.t_handle_s:
             log.warning("бюджет таймаутов: t_req=%.2f <= t_handle=%.2f",
                         self.t_req_s, self.t_handle_s)
+        if self.tau_s <= 0:
+            raise ValueError("tau должен быть положительным")
