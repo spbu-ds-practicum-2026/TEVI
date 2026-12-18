@@ -76,6 +76,21 @@ class ScenarioT02(Scenario):
                 f"ответы={dict(self.responses)}, A={self._peak(A)}, B={self._peak(B)}"
             ) from error
 
+    def _check_final_limits(self) -> None:
+        errors = []
+        for user in (A, B):
+            maximum = self.limits.get_max(user)
+            if maximum != self.effective:
+                errors.append(f"user={user} максимум {maximum}, ожидалось Q={self.effective}")
+            local = self.limits.get_max_by_node(user)
+            print(f"user={user}: " + ", ".join(f"{n}={local[n]}" for n in sorted(self.nodes)))
+            for node, count in local.items():
+                if count > self.q:
+                    errors.append(f"user={user} {node}={count} превышает q={self.q}")
+        if errors:
+            raise AssertionError("\n".join(errors))
+        print("[PASS] Локальные квоты соблюдены на протяжении всего испытания")
+
     async def check_scenario(self) -> None:
         print("Подготовка. Ожидание согласованных таблиц, квот и маршрутов")
         await self._wait(self._ready, "готовность трёх узлов", 60)
@@ -111,5 +126,6 @@ class ScenarioT02(Scenario):
             raise AssertionError("После дочитывания журналов изменилось распределение допусков")
         self._report(A, B)
         print(f"Итог за окно {self.window} с. A={self.limits.get_max(A)}, B={self.limits.get_max(B)}")
+        self._check_final_limits()
         print(f"Q={self.effective} достигнут, квоты независимы, повторное насыщение подтверждено, "
               f"глобальный лимит L={self.limit} соблюдён")

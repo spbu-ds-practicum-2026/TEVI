@@ -1,6 +1,10 @@
+import asyncio
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from unittest.mock import AsyncMock, patch
+
+from ...scenario_t02 import ScenarioT02
 
 from ..checkers import LimitChecker, MembershipChecker, QuotaChecker, RoutingChecker
 
@@ -72,6 +76,80 @@ class LimitTests(unittest.TestCase):
         self.admit(4_000_000_000, request="later")
         self.assertEqual(self.checker.peak_by_node(1, {"new", "later"}), {"n1": 1})
         self.assertEqual(self.checker.get_max(1), 2)
+
+    def test_independent_peaks_in_disjoint_windows(self):
+        self.admit(0)
+        self.admit(1_000_000_000)
+        self.admit(2_000_000_001, node="n2")
+        self.admit(2_000_000_001, node="n2")
+        self.admit(0, user="2", node="n3")
+        self.assertEqual(self.checker.get_max_by_node(1), {"n1": 2, "n2": 2})
+        self.assertEqual(self.checker.get_max_by_node("2"), {"n3": 1})
+        self.assertEqual(self.checker.get_max_by_node("unknown"), {})
+
+    def test_late_event_changes_only_its_node_peak(self):
+        self.admit(3_000_000_000, node="n2")
+        self.admit(1_000_000_001)
+        self.admit(0)
+        self.assertEqual(self.checker.get_max_by_node(1), {"n1": 1, "n2": 1})
+        self.admit(1)
+        self.assertEqual(self.checker.get_max_by_node(1), {"n1": 2, "n2": 1})
+
+
+class FinalLimitsTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        config = dict(nodes=["n1", "n2", "n3"], n0=3, L=100, T=5)
+        self.scenario = ScenarioT02(config, AsyncMock(), "http://localhost/v1/check")
+        self.addAsyncCleanup(self.scenario.generator.close)
+
+    def admit(self, user, ts, counts):
+        for index, count in enumerate(counts, 1):
+            for i in range(count):
+                request = f"{user}-{ts}-{index}-{i}"
+                self.scenario.requests[user].add(request)
+                self.scenario.limits.process_event(dict(
+                    event="admission", source=f"n{index}", ts_ns=ts,
+                    user_id=user, request_id=request,
+                ))
+
+    async def test_local_violation_even_when_global_peak_equals_q(self):
+        self.admit("1", 0, (33, 33, 33))
+        self.admit("2", 0, (34, 32, 33))
+        self.assertEqual(self.scenario.limits.get_max("2"), 99)
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(AssertionError, "user=2 n1=34"):
+            self.scenario._check_final_limits()
+
+    async def test_late_extra_admission_after_first_stage(self):
+        scenario = self.scenario
+
+        def start(user):
+            ts = 10_000_000_000 if scenario.stage == 4 else 0
+            self.admit(user, ts, (33, 33, 33))
+            scenario.responses[user, 429] = 1
+            if scenario.stage == 2:
+                scenario.independent = True
+
+        queue = asyncio.Queue()
+        scenario.collector.next_event.side_effect = queue.get
+
+        def stop():
+            # The final log line belongs to an earlier window, outside stage 4.
+            queue.put_nowait(dict(event="admission", source="n1", ts_ns=1,
+                                  user_id="1", request_id="late"))
+            queue.put_nowait(None)
+
+        scenario.collector.stop.side_effect = stop
+        with (patch.object(scenario, "_ready", return_value=True),
+              patch.object(scenario.generator, "start", side_effect=start),
+              patch("asyncio.sleep", new_callable=AsyncMock),
+              redirect_stdout(StringIO()) as output):
+            with self.assertRaises(AssertionError) as error:
+                await scenario.run()
+        self.assertIn("[PASS] Этап 1", output.getvalue())
+        self.assertIn("[PASS] Этап 4", output.getvalue())
+        self.assertIn("максимум 100, ожидалось Q=99", str(error.exception))
+        self.assertIn("user=1 n1=34", str(error.exception))
+        self.assertNotIn("[PASS] Локальные квоты", output.getvalue())
 
 
 class StateTests(unittest.TestCase):

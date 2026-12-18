@@ -52,6 +52,21 @@ class LimitChecker(Checker):
     def get_max(self, user_id: str | int) -> int:
         return self._max.get(str(user_id), 0)
 
+    def get_max_by_node(self, user_id: str | int) -> Counter[str]:
+        """Independent per-node maxima over all inclusive windows of this user."""
+        rows = self._history.get(str(user_id), [])
+        counts = Counter()
+        maxima = Counter()
+        left = 0
+        for ts, node, _ in rows:
+            while rows[left][0] < ts - self.window_ns:
+                counts[rows[left][1]] -= 1
+                left += 1
+            counts[node] += 1
+            # Only the node receiving this admission can set a new maximum.
+            maxima[node] = max(maxima[node], counts[node])
+        return maxima
+
     def peak_by_node(self, user_id: str | int, request_ids: set[str]) -> Counter[str]:
         """Counts in the first busiest window restricted to the supplied requests."""
         rows = [r for r in self._history.get(str(user_id), []) if r[2] in request_ids]
