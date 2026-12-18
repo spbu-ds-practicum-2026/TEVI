@@ -56,3 +56,17 @@ def test_rejects_invalid_cluster_config(tmp_path, monkeypatch, options, error):
 
     with pytest.raises(ValueError, match=error):
         NodeConfig.load(str(path))
+
+def test_tau_and_generation_path(tmp_path, monkeypatch):
+    import json
+    from app.config import NodeConfig
+    f = tmp_path / "cluster.json"
+    f.write_text(json.dumps({"nodes": {"n1": "node1:8080"},
+                             "tau": 2.5,
+                             "generation_path": str(tmp_path / "gen")}),
+                 encoding="utf-8")
+    monkeypatch.setenv("NODE_ID", "n1")
+    cfg = NodeConfig.load(str(f))
+    assert cfg.tau_s == 2.5
+    assert cfg.tau_ns == 2_500_000_000
+    assert cfg.generation_path == str(tmp_path / "gen")
