@@ -4,20 +4,15 @@
 
 ## Запуск
 
-Нужны локальный Linux-хост, Bash, Python 3.11+, Docker Engine с Compose 2.24.4+ и доступом обычного пользователя, `sudo`, `nsenter` и `iptables`. Из корня этой рабочей копии запустите [run_d01.sh](services/scripts/run_d01.sh).
+Нужны локальный Linux-хост, Bash, Python 3.11+, Docker Engine с Compose 2.24.4+ и доступом обычного пользователя, `sudo`, `nsenter` и `iptables`. Из корня измерительной рабочей копии выполните
 
 ```bash
+./services/scripts/setup_test_env.sh
+sudo -v
 ./services/scripts/run_d01.sh
 ```
 
-Скрипт выбирает первый подходящий Python с HTTPX из `PYTHON`, `services/.venv`, соседнего `../TEVI/services/.venv` или системного `python3`. Он запрашивает sudo для сетевого этапа и выводит результаты только в консоль. Если окружения ещё нет, подготовьте его один раз.
-
-```bash
-python3 -m venv services/.venv
-source services/.venv/bin/activate
-python -m pip install -r services/generator/services/new_generator/requirements.txt
-./services/scripts/run_d01.sh
-```
+Первая команда нужна при первом запуске и после изменения зависимостей. [run_d01.sh](services/scripts/run_d01.sh) вызывает `run_test.sh --isolated` и использует только `services/.venv/bin/python` этой копии. Активировать окружение не нужно. Из другого каталога укажите полный путь к скрипту. Результаты выводятся в консоль.
 
 Скрипт собирает отдельный стенд из текущей копии D01, выбирает свободный локальный порт и удаляет проект при выходе. Обычные узлы из main не публикуют `gossip_exchange`, поэтому при повторном использовании их контейнеров выборка `D_gossip` будет пустой. Не запускайте Python от root. Для разделения нужны права на изменение правил внутри сетевых пространств узлов. Если проверка привилегий перед этапом 4 не проходит, сценарий печатает причину и частичные результаты этапов 1–3.
 
