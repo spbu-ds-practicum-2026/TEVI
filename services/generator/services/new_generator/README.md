@@ -3,16 +3,16 @@
 Требуется Python 3.11 или новее. Команды ниже выполняются из корня репозитория.
 
 ```bash
-python -m pip install -r services/generator/services/new_generator/requirements.txt
+./services/scripts/setup_test_env.sh
 ```
 
 ## CLI
 
 ```bash
-python -m services.generator.services.new_generator http://localhost:8080/v1/check \
+services/.venv/bin/python -m services.generator.services.new_generator http://localhost:8080/v1/check \
   --interval 0.1 --users 1 2 3
 
-python -m services.generator.services.new_generator http://localhost:8080/v1/check \
+services/.venv/bin/python -m services.generator.services.new_generator http://localhost:8080/v1/check \
   --interval 0.1 --users 1 2 3 --errors-only > generator.log
 ```
 

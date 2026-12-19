@@ -23,5 +23,6 @@ limiter = RateLimiter(store, QuotaCalculator(limit=100, n_0=4))
 Для запуска тестов из `node/` нужен `pytest`.
 
 ```sh
-python -m pytest -q tests
+../scripts/setup_test_env.sh
+../.venv/bin/python -m pytest -q tests
 ```

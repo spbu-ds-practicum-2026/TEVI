@@ -39,9 +39,7 @@ flowchart LR
 Команды установки из корня репозитория.
 
 ```bash
-python3 -m venv services/.venv
-source services/.venv/bin/activate
-python -m pip install -r services/generator/services/new_generator/requirements.txt
+./services/scripts/setup_test_env.sh
 ```
 
 В [конфигурации кластера](../../../../config/cluster.json) заданы узлы и параметры Middleware. [План тестирования](../../../../../docs/test_plan.md) определяет топологию, действия и критерии испытаний. Сценарий получает нужные значения из этих источников. URL генератора указывают с точки зрения места запуска Python. Для запуска на хосте со штатным пробросом порта это `http://localhost:8080/v1/check`.
@@ -189,7 +187,7 @@ if __name__ == "__main__":
 Из корня репозитория запустите тесты на стандартном `unittest`.
 
 ```bash
-python -m unittest services.generator.services.new_generator.framework.tests.test_{framework,checkers,failure,partition}
+services/.venv/bin/python -m unittest services.generator.services.new_generator.framework.tests.test_{framework,checkers,failure,partition}
 ```
 
 В тестах используется подменённый Docker CLI и HTTP-транспорт. Они проверяют пробуждение по callback без новых логов, абсолютный таймаут, завершение уже отправленных запросов при отмене, доставку фоновых ошибок, финальную сверку, сохранение одинаковых записей и обязательный `init`.

@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-python=${PYTHON:-python3}
-if [[ -z ${PYTHON:-} && -z ${VIRTUAL_ENV:-} && -x services/.venv/bin/python ]]; then
-    python=services/.venv/bin/python
-fi
-"$python" -c 'import httpx'
+source "$(dirname "${BASH_SOURCE[0]}")/test_env.sh"
 
 work=$(mktemp -d /tmp/tevit02.XXXXXXXXXX)
 export TEVI_SERVICES="$work"
