@@ -1,6 +1,7 @@
 """Network split scenarios. All timestamps below come from the service logs."""
 
 from abc import abstractmethod
+from collections import Counter
 
 from .framework import Event, EventCollector, Scenario
 from .framework.checkers import (
@@ -61,10 +62,13 @@ def check_quarantines(routing: RoutingChecker, quarantine: QuarantineChecker) ->
 
 
 class NetworkPartitionScenario(Scenario):
-    user = "1"
     title: str
 
-    def __init__(self, config: dict, collector: EventCollector, url: str, compose: tuple[str, ...]):
+    def __init__(self, config: dict, collector: EventCollector, url: str, compose: tuple[str, ...],
+                 users_count: int = 3):
+        if type(users_count) is not int or users_count < 1:
+            raise ValueError("users_count должен быть положительным целым числом")
+        self.users = tuple(str(i) for i in range(1, users_count + 1))
         self.nodes = set(config["nodes"])
         if self.nodes != {"n1", "n2", "n3", "n4"} or config["n0"] != 4:
             raise ValueError("Т05 и Т06 требуют четыре штатных узла")
@@ -75,24 +79,25 @@ class NetworkPartitionScenario(Scenario):
         self.quota = QuotaChecker(verbose=True)
         self.active = ActiveGroupChecker(verbose=True)
         self.routing = RoutingChecker(show_changes=True)
+        self.routing.verbose_user = self.users[0]
         self.quarantine = QuarantineChecker(self.hold, verbose=True)
         self.limits = LimitChecker(self.limit, config["T"])
         self.stages: list[set[str]] = []
-        self.successes: set[str] = set()
+        self.successes: set[tuple[str, str]] = set()
         self.admissions: list[Event] = []
         self.reported: set[tuple[str, int]] = set()
         super().__init__(Generator(url, 0.02, self.on_result), collector,
                          [self.members, self.quota, self.active, self.routing, self.quarantine, self.limits])
 
     def process_result(self, result: RequestResult) -> None:
-        if self.routing.verbose:
+        if self.routing.verbose and result.user_id == self.routing.verbose_user:
             print(f"[RECV] user={result.user_id} request={result.request_id} status={result.status}")
-        if result.user_id == self.user and result.status == 200:
-            self.successes.add(result.request_id)
+        if result.user_id in self.users and result.status == 200:
+            self.successes.add((result.user_id, result.request_id))
 
     def process_event(self, event: Event) -> None:
         super().process_event(event)
-        if event["event"] == "admission" and event["user_id"] == self.user:
+        if event["event"] == "admission" and event["user_id"] in self.users:
             self.admissions.append(event)
 
     def _stable(self, groups: list[set[str]], eligible: list[set[str]]) -> bool:
@@ -139,10 +144,12 @@ class NetworkPartitionScenario(Scenario):
                        *(events[-1]["ts_ns"] for events in self.quota.history.values()),
                        *(changes[-1].ts_ns for changes in self.members.history.values() if changes))
 
+        required = {(node, user) for node in selected for user in self.users}
+
         def served() -> bool:
-            successful = {e["source"] for e in self.admissions[offset:]
-                          if e["ts_ns"] >= boundary and e["request_id"] in self.successes}
-            return self._stable(groups, [selected]) and selected <= successful
+            successful = {(e["source"], e["user_id"]) for e in self.admissions[offset:]
+                          if e["ts_ns"] >= boundary and (e["user_id"], e["request_id"]) in self.successes}
+            return self._stable(groups, [selected]) and required <= successful
 
         await self._wait(served, "Не все участники активной группы обслужили запросы", 20)
         self._check_history()
@@ -168,9 +175,12 @@ class NetworkPartitionScenario(Scenario):
         await self._wait(lambda: self._stable(full, full), "Кластер не стабилизировался")
         self._check_history()
         self.stages.append(self.active.active.copy())
-        self.generator.start(self.user)
-        await self._wait(lambda: self.limits.get_max(self.user) == self.limit, "Лимит не достигнут", 20)
-        print(f"[PASS] Кластер стабилизирован, достигнут лимит {self.limit}")
+        for user in self.users:
+            self.generator.start(user)
+        await self._wait(lambda: all(self.limits.get_max(u) == self.limit for u in self.users),
+                         "насыщение лимита каждого пользователя", 20)
+        for user in self.users:
+            print(f"[PASS] user={user} достигнут лимит {self.limits.get_max(user)}/{self.limit}")
         try:
             await self._split()
             print("Полное восстановление связности")
@@ -183,7 +193,8 @@ class NetworkPartitionScenario(Scenario):
             raise AssertionError("После дочитывания журналов полная связность не подтверждена")
         print("=== Результаты ===")
         print(" -> ".join(map(_group, self.stages)))
-        print(f"Максимум допусков за T: {self.limits.get_max(self.user)}/{self.limit}")
+        for user in self.users:
+            print(f"user={user} максимум допусков за T: {self.limits.get_max(user)}/{self.limit}")
         print("[PASS] Преемственность соблюдена\n[PASS] Выдержки соблюдены\n[PASS] Глобальный лимит соблюдён")
 
 
@@ -235,18 +246,19 @@ class ScenarioT06(NetworkPartitionScenario):
                 if period.end_ns is None:
                     raise AssertionError(f"{node}: карантин ещё не завершён")
                 self.windows.append((period.start_ns, period.end_ns))
-        self.stage_count = self._successful_admissions()
-        if self.stage_count:
+        counts = self._successful_admissions()
+        self.stage_count = counts.total()
+        if all(counts[u] for u in self.users):
             self._report_availability(self.stage_count)
         else:
             print(f"[AVAILABILITY] {self.retained}: ожидаем дочитывания событий и ответов")
         print(f"[PASS] Повторного карантина {self.retained} не было")
 
-    def _successful_admissions(self) -> int:
+    def _successful_admissions(self) -> Counter[str]:
         # Overlapping quarantines must not double-count an admission.
-        return sum(
-            1 for event in self.admissions
-            if event["source"] == self.retained and event["request_id"] in self.successes
+        return Counter(
+            event["user_id"] for event in self.admissions
+            if event["source"] == self.retained and (event["user_id"], event["request_id"]) in self.successes
             and any(start <= event["ts_ns"] < end for start, end in self.windows)
         )
 
@@ -256,11 +268,13 @@ class ScenarioT06(NetworkPartitionScenario):
 
     def _check_final_history(self) -> None:
         super()._check_final_history()
-        count = self._successful_admissions()
-        if not count:
+        counts = self._successful_admissions()
+        missing = [u for u in self.users if not counts[u]]
+        if missing:
             raise AssertionError(
                 f"Т06, этап 3: у {self.retained} нет допусков с HTTP 200 во время "
-                f"карантина новых участников, интервалы [начало, конец) в нс: {self.windows}"
+                f"карантина новых участников для пользователей {missing}, интервалы [начало, конец) в нс: {self.windows}"
             )
+        count = counts.total()
         if count != self.stage_count:
             self._report_availability(count)

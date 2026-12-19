@@ -193,6 +193,7 @@ class RoutingChecker(Checker):
     def __init__(self, verbose: bool = False, show_changes: bool = False) -> None:
         self.verbose = verbose
         self.show_changes = show_changes
+        self.verbose_user: str | None = None
         self.initialized = False
         self.routable_ids: list[str] = []
         self.history: list[Event] = []
@@ -212,7 +213,7 @@ class RoutingChecker(Checker):
                 print("[ROUTING]", ", ".join(self.routable_ids) or "∅")
         elif event["event"] == "forward_attempt":
             self.attempts.append(event)
-            if self.verbose:
+            if self.verbose and (self.verbose_user is None or event["user_id"] == self.verbose_user):
                 print(f"[SEND] user={event['user_id']} request={event['request_id']} node={event['node_id']}")
 
     def check_attempts(self) -> None:

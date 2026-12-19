@@ -12,12 +12,15 @@ from .generator import Generator, RequestResult
 
 class NodeFailureScenario(Scenario):
     target = "n4"
-    user = "1"
     title: str
     fail_action: str
     recover_action: str
 
-    def __init__(self, config: dict, collector: EventCollector, url: str, compose: tuple[str, ...]):
+    def __init__(self, config: dict, collector: EventCollector, url: str, compose: tuple[str, ...],
+                 users_count: int = 3):
+        if type(users_count) is not int or users_count < 1:
+            raise ValueError("users_count должен быть положительным целым числом")
+        self.users = tuple(str(i) for i in range(1, users_count + 1))
         self.compose = compose
         self.nodes = set(config["nodes"])
         self.others = self.nodes - {self.target}
@@ -32,23 +35,29 @@ class NodeFailureScenario(Scenario):
         self.routing = RoutingChecker(show_changes=True)
         self.quarantine = QuarantineChecker(self.hold, verbose=True)
         self.limits = LimitChecker(self.limit, config["T"])
-        self.successes: set[str] = set()
+        self.successes: set[tuple[str, str]] = set()
         self.admissions: list[Event] = []
         super().__init__(Generator(url, 0.02, self.on_result), collector,
                          [self.membership, self.quota, self.routing, self.quarantine, self.limits])
 
     def process_result(self, result: RequestResult) -> None:
-        if result.user_id == self.user and result.status == 200:
-            self.successes.add(result.request_id)
+        if result.user_id in self.users and result.status == 200:
+            self.successes.add((result.user_id, result.request_id))
 
     def process_event(self, event: Event) -> None:
         super().process_event(event)
-        if event["event"] == "admission" and event["user_id"] == self.user:
+        if event["event"] == "admission" and event["user_id"] in self.users:
             self.admissions.append(event)
 
     def _served(self, nodes: set[str], since_ns: int) -> bool:
-        return any(e["source"] in nodes and e["ts_ns"] >= since_ns
-                   and e["request_id"] in self.successes for e in reversed(self.admissions))
+        pending = set(self.users)
+        for e in reversed(self.admissions):
+            if (e["source"] in nodes and e["ts_ns"] >= since_ns
+                    and (e["user_id"], e["request_id"]) in self.successes):
+                pending.discard(e["user_id"])
+                if not pending:
+                    return True
+        return False
 
     def _consistent(self) -> bool:
         return (self.membership.consistent(self.nodes, "alive")
@@ -118,9 +127,12 @@ class NodeFailureScenario(Scenario):
         print(f"=== {self.title} ===")
         await self._wait(self._ready, "стабилизация", 60)
         print("[PASS] Кластер стабилизирован")
-        self.generator.start(self.user)
-        await self._wait(lambda: self.limits.get_max(self.user) == self.limit, "насыщение лимита")
-        print(f"[PASS] Глобальный лимит достигнут: {self.limits.get_max(self.user)}/{self.limit}")
+        for user in self.users:
+            self.generator.start(user)
+        await self._wait(lambda: all(self.limits.get_max(u) == self.limit for u in self.users),
+                         "насыщение лимита каждого пользователя")
+        for user in self.users:
+            print(f"[PASS] user={user} достигнут лимит {self.limits.get_max(user)}/{self.limit}")
         self.initial_incarnation = self.membership.get_table(self.target)[self.target][1]
         self.initial_generation = self.membership.generations[self.target]
         self.initial_inits = len(self.membership.inits[self.target])
@@ -162,7 +174,9 @@ class NodeFailureScenario(Scenario):
         self.routing.check_no_attempts(self.target, excluded_at, restored_at)
         print("[PASS] Таблицы согласованы, квоты и обслуживание восстановлены")
         print("[PASS] Пересылок во время карантина не было")
-        print(f"=== Результаты ===\nМаксимум допусков за T: {self.limits.get_max(self.user)}/{self.limit}")
+        print("=== Результаты ===")
+        for user in self.users:
+            print(f"user={user} максимум допусков за T: {self.limits.get_max(user)}/{self.limit}")
         print("[PASS] Глобальный лимит соблюдён")
 
 
