@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 from ... import network_partition
 from ...generator import RequestResult
 from ...network_partition import NetworkPartition
-from ...partition_scenarios import ScenarioT06, check_continuity, check_quarantines
+from ...partition_scenarios import ScenarioT05, ScenarioT06, check_continuity, check_quarantines
 from ..checkers import (
     ActiveGroupChecker, MembershipChecker, Quarantine, QuarantineChecker, QuotaChecker, RoutingChecker,
     check_group_hold,
@@ -223,7 +223,7 @@ class TopologyTests(unittest.IsolatedAsyncioTestCase):
 class AvailabilityTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.scenario = ScenarioT06(dict(n0=4, nodes=NODES, T=5, T_grace=8, L=100),
-                                    AsyncMock(), "http://localhost/v1/check", ())
+                                    AsyncMock(), "http://localhost/v1/check", (), users_count=1)
         self.addAsyncCleanup(self.scenario.generator.close)
         self.scenario._stage = AsyncMock(side_effect=self.stage)
         self.output = StringIO()
@@ -299,3 +299,53 @@ class AvailabilityTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "interrupted"):
             await self.scenario._split()
         self.assertFalse(self.scenario.routing.verbose)
+
+    async def test_verbose_filter_does_not_filter_observations(self):
+        scenario = ScenarioT06(dict(n0=4, nodes=NODES, T=5, T_grace=8, L=100),
+                               AsyncMock(), "http://localhost/v1/check", ())
+        self.addAsyncCleanup(scenario.generator.close)
+        scenario.retained, scenario.windows, scenario.stage_count = "n3", [(10, 25)], 0
+        scenario.routing.verbose = True
+        for user in ("1", "2", "3"):
+            scenario.process_event(event("forward_attempt", 14, node_id="n3",
+                                         user_id=user, request_id="101"))
+            scenario.process_event(dict(event="admission", source="n3", ts_ns=15,
+                                        user_id=user, request_id="101"))
+            status = 429 if user == "3" else 200
+            scenario.process_result(RequestResult(datetime.now(), user, "101", status))
+            self.assertEqual(scenario.limits.get_max(user), 1)
+        self.assertEqual(len(scenario.routing.attempts), 3)
+        self.assertNotIn("user=2", self.output.getvalue())
+        self.assertNotIn("user=3", self.output.getvalue())
+        self.assertIn("[RECV] user=1", self.output.getvalue())
+        self.assertIn("[SEND] user=1", self.output.getvalue())
+        with patch.object(scenario, "_check_history"):
+            with self.assertRaisesRegex(AssertionError, "пользователей .*3"):
+                scenario._check_final_history()
+            scenario.process_result(RequestResult(datetime.now(), "3", "101", 200))
+            scenario._check_final_history()
+
+    async def test_each_user_must_saturate_before_partition(self):
+        for cls in (ScenarioT05, ScenarioT06):
+            config = dict(n0=4, nodes=NODES, T=5, T_grace=8, L=1)
+            with self.assertRaises(ValueError):
+                cls(config, AsyncMock(), "http://localhost", (), users_count=0)
+            scenario = cls(config, AsyncMock(), "http://localhost", (), users_count=2)
+            self.addAsyncCleanup(scenario.generator.close)
+            scenario.network = AsyncMock()
+            scenario._check_history = lambda: None
+            scenario._stable = lambda *_: True
+            scenario._split = AsyncMock(side_effect=RuntimeError("split"))
+            async def wait(condition, message, *args):
+                if condition():
+                    return
+                for user in ("1", "2"):
+                    self.assertFalse(condition())
+                    scenario.process_event(dict(event="admission", source="n1", ts_ns=10,
+                                                user_id=user, request_id=user))
+                self.assertTrue(condition())
+            scenario._wait = wait
+            with patch.object(scenario.generator, "start") as start:
+                with self.assertRaisesRegex(RuntimeError, "split"):
+                    await scenario.check_scenario()
+                self.assertEqual([c.args for c in start.call_args_list], [("1",), ("2",)])

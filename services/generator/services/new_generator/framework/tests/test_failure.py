@@ -1,8 +1,10 @@
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime
 from io import StringIO
 from unittest.mock import AsyncMock, patch
 
+from ...generator import RequestResult
 from ...node_failure import ScenarioT03, ScenarioT04
 from ..checkers import MembershipChecker, QuarantineChecker, QuotaChecker, RoutingChecker, check_hold
 
@@ -147,3 +149,19 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             command.return_value.wait.return_value = 1
             with self.assertRaisesRegex(RuntimeError, "pause node4"):
                 await scenario._action("pause")
+
+    async def test_service_requires_matching_user_and_request_after_boundary(self):
+        for cls in (ScenarioT03, ScenarioT04):
+            scenario = self.scenario(cls)
+            self.assertEqual(scenario.users, ("1", "2", "3"))
+            for user in scenario.users:
+                scenario.process_event(dict(event="admission", source="n4", ts_ns=12,
+                                            user_id=user, request_id="same"))
+            for user in ("1", "2"):
+                scenario.process_result(RequestResult(datetime.now(), user, "same", 200))
+            scenario.process_result(RequestResult(datetime.now(), "3", "same", 429))
+            self.assertFalse(scenario._served({"n4"}, 12))
+            scenario.process_result(RequestResult(datetime.now(), "3", "same", 200))
+            self.assertTrue(scenario._served({"n4"}, 12))
+            self.assertFalse(scenario._served({"n4"}, 13))
+            self.assertFalse(scenario._served({"n1"}, 12))
