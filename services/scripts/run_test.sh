@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 isolated=false
 if [[ $# == 1 && $1 == --isolated ]]; then
     isolated=true
@@ -10,11 +9,7 @@ elif [[ $# != 0 ]]; then
     exit 2
 fi
 
-python=${PYTHON:-python3}
-if [[ -z ${PYTHON:-} && -z ${VIRTUAL_ENV:-} && -x services/.venv/bin/python ]]; then
-    python=services/.venv/bin/python
-fi
-"$python" -c 'import httpx'
+source "$(dirname "${BASH_SOURCE[0]}")/test_env.sh"
 
 export TEVI_SERVICES="$PWD/services"
 file="$TEVI_SERVICES/docker-compose.yml"

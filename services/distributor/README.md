@@ -5,10 +5,8 @@
 ## Локальный запуск (Python 3.12)
 
 ```sh
-python3.12 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-CONFIG_PATH=../config/cluster.json python -m uvicorn app.main:app --host 0.0.0.0 --port 8080
+../scripts/setup_test_env.sh
+CONFIG_PATH=../config/cluster.json ../.venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8080
 ```
 
 ## Запуск в Docker
@@ -158,9 +156,8 @@ curl -i http://localhost:8080/internal/gossip \
 
 ## Тесты
 
-В локальном виртуальном окружении выполни:
+После подготовки окружения выполните из `services/distributor/`
 
 ```sh
-python -m pip install -r requirements.txt pytest
-python -m pytest
+../.venv/bin/python -m pytest
 ```

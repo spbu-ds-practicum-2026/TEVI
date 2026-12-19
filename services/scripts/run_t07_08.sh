@@ -1,4 +1,7 @@
-source services/.venv/bin/activate
+#!/usr/bin/env bash
+set -euo pipefail
 
-python -m services.scripts.test_t07
-python -m services.scripts.test_t08
+source "$(dirname "${BASH_SOURCE[0]}")/test_env.sh"
+
+"$python" -m services.scripts.test_t07
+"$python" -m services.scripts.test_t08

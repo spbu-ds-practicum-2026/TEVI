@@ -24,17 +24,15 @@ TEVI ограничивает число запросов каждого пол�
 
 Выполняйте команды из корня репозитория в Bash. Для стенда нужны Docker Engine, Docker Compose с поддержкой `--wait`, свободный порт 8080 и curl для ручной проверки. Зависимости сервисов устанавливаются при сборке образов.
 
-Для генератора, сценариев и автоматических тестов нужен Python 3.11+ с `venv`. Создайте окружение один раз и активируйте его в каждом новом терминале.
+Для генератора, сценариев и автоматических тестов нужен Python 3.11+ с модулями `venv` и `pip`. Один раз выполните из корня проекта
 
 ```bash
-python3 -m venv services/.venv
-source services/.venv/bin/activate
-python -m pip install -r services/node/requirements.txt \
-  -r services/distributor/requirements.txt \
-  -r services/generator/services/new_generator/requirements.txt
+./services/scripts/setup_test_env.sh
 ```
 
-Для тестов целевого сервиса ниже приведена отдельная установка. Узел и целевой сервис фиксируют разные версии FastAPI, Uvicorn и HTTPX.
+Скрипт подготовит `services/.venv` для узла, распределителя и генератора и отдельное `services/.venv-target` для тестов целевого сервиса из-за разных версий зависимостей. После изменения требований повторите команду. Существующие окружения используются повторно.
+
+Активация окружения не нужна. Скрипты запуска сами находят локальный Python и не устанавливают пакеты. Из другого каталога укажите полный путь к скрипту.
 
 ## Запуск стенда
 
@@ -61,14 +59,14 @@ curl -i http://127.0.0.1:8080/v1/check \
 После стабилизации отправляйте запросы от двух пользователей с интервалом 0,1 секунды для каждого. Генератор печатает идентификаторы и статусы ответов. Остановите его через Ctrl+C перед запуском сценариев.
 
 ```bash
-python -m services.generator.services.new_generator http://127.0.0.1:8080/v1/check --interval 0.1 --users 1 2
+services/.venv/bin/python -m services.generator.services.new_generator http://127.0.0.1:8080/v1/check --interval 0.1 --users 1 2
 ```
 
 ## Сценарии Т01–Т08
 
 Запускайте по одному сценарию. Т01 и Т03–Т06 перезапускают стандартный стенд, прерывая текущий трафик. Контейнеры и тома сохраняются. После изменения кода сервисов сначала обновите образы и контейнеры командами из раздела запуска.
 
-Для Т03–Т06 в [run_scenarios.py](services/generator/services/new_generator/run_scenarios.py) в ветке для четырёх узлов замените только имя класса в строке `scenario = ScenarioT06(config, collector, url, compose)`. Для Т02 класс выбирается автоматически.
+Для Т03–Т06 в [run_scenarios.py](services/generator/services/new_generator/run_scenarios.py) в ветке для четырёх узлов замените только имя класса в строке `scenario = ScenarioT05(config, collector, url, compose)`. Для Т02 класс выбирается автоматически.
 
 В Т03–Т06 по умолчанию три пользователя независимо отправляют запросы каждые 20 мс. Сценарий ждёт насыщения каждого до отказа и выводит максимумы отдельно. Чтобы изменить число пользователей, передайте положительное целое число, например `ScenarioT05(config, collector, url, compose, users_count=2)` в той же строке.
 
@@ -80,12 +78,12 @@ python -m services.generator.services.new_generator http://127.0.0.1:8080/v1/che
 | [Т04](services/generator/services/new_generator/T03-T04.md) | Пауза и восстановление без смены поколения | Docker, `ScenarioT04` | `./services/scripts/run_test.sh` |
 | [Т05](services/generator/services/new_generator/T05-T06.md) | Разделение на две пары и восстановление | Linux, локальный Docker, sudo, `ScenarioT05` | `sudo -v && ./services/scripts/run_test.sh` |
 | [Т06](services/generator/services/new_generator/T05-T06.md) | Преемственность группы при переходах 4 → 2 → 1 → 3 → 4 | Linux, локальный Docker, sudo, `ScenarioT06` | `sudo -v && ./services/scripts/run_test.sh` |
-| [Т07](services/scripts/T07-T08.md) | Потеря, перестановка и дублирование gossip | Python без Docker | `python -m services.scripts.test_t07` |
-| [Т08](services/scripts/T07-T08.md) | Потеря ответа после допуска и повторная пересылка | Python без Docker | `python -m services.scripts.test_t08` |
+| [Т07](services/scripts/T07-T08.md) | Потеря, перестановка и дублирование gossip | Python без Docker | `services/.venv/bin/python -m services.scripts.test_t07` |
+| [Т08](services/scripts/T07-T08.md) | Потеря ответа после допуска и повторная пересылка | Python без Docker | `services/.venv/bin/python -m services.scripts.test_t08` |
 
 - **Т02** создаёт временную копию конфигурации без n4. Квота равна 33, суммарно достижимы 99 допусков. Освободите порт командой `docker compose -f services/docker-compose.yml stop`. После теста временный проект удаляется.
 - **Т05 и Т06** требуют `nsenter` и `iptables` на хосте. Выполняйте `sudo -v` в том же терминале. Docker должен быть доступен обычному пользователю. Сценарии вызывают `sudo -n` для работы с сетевыми пространствами узлов. Не запускайте весь скрипт от root.
-- **Т07 и Т08 вместе** запускаются командой `bash services/scripts/run_t07_08.sh`. Скрипт активирует `services/.venv`. Проверьте обе строки `[PASS] T07` и `[PASS] T08`.
+- **Т07 и Т08 вместе** запускаются командой `./services/scripts/run_t07_08.sh`. Проверьте обе строки `[PASS] T07` и `[PASS] T08`.
 
 ## Журналы и остановка
 
@@ -107,19 +105,12 @@ docker compose -f services/docker-compose.yml down
 
 ## Автоматические тесты
 
-В активном `services/.venv` запустите наборы раздельно, поскольку у узла и распределителя пакет называется `app`. Docker и sudo для этих проверок не нужны.
+После подготовки окружений запускайте наборы отдельно из корня проекта. У узла и распределителя совпадают имена пакетов `app`.
 
 ```bash
-(cd services/node && python -m pytest -q tests)
-(cd services/distributor && python -m pytest -q tests)
-python -m unittest services.generator.services.new_generator.framework.tests.test_{framework,checkers,failure,partition}
-```
-
-Для целевого сервиса используйте отдельное окружение.
-
-```bash
-python3 -m venv services/.venv-target
-services/.venv-target/bin/python -m pip install -r services/generator/services/target/requirements-test.txt
+(cd services/node && ../.venv/bin/python -m pytest -q tests)
+(cd services/distributor && ../.venv/bin/python -m pytest -q tests)
+services/.venv/bin/python -m unittest services.generator.services.new_generator.framework.tests.test_{framework,checkers,failure,partition}
 (cd services/generator/services/target && ../../../.venv-target/bin/python -m pytest -q)
 ```
 
