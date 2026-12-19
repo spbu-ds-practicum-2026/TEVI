@@ -9,6 +9,7 @@ from pathlib import Path
 from .framework import EventCollector
 from .node_failure import ScenarioT03, ScenarioT04
 from .partition_scenarios import ScenarioT05, ScenarioT06
+from .scenario_d01 import ScenarioD01
 from .scenario_t02 import ScenarioT02
 
 
@@ -27,10 +28,11 @@ async def main() -> None:
     else:
         compose = ("docker", "compose", "-p", os.environ["COMPOSE_PROJECT_NAME"],
                    "-f", str(services / "docker-compose.yml"))
-        # Select ScenarioT03, ScenarioT04, ScenarioT05 or ScenarioT06 here for run_test.sh.
-        scenario = ScenarioT05(config, collector, url, compose)
+        # Select ScenarioD01, ScenarioT03, ScenarioT04, ScenarioT05 or ScenarioT06 here for run_test.sh.
+        scenario = ScenarioD01(config, collector, url, compose)
     await scenario.run()
-    print(f"[PASS] {type(scenario).__name__}")
+    if not isinstance(scenario, ScenarioD01):
+        print(f"[PASS] {type(scenario).__name__}")
 
 
 if __name__ == "__main__":

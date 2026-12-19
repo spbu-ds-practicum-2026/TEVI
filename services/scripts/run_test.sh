@@ -65,7 +65,19 @@ else
 fi
 MIDDLEWARE_LOG_SINCE=$(docker info --format '{{.SystemTime}}')
 export MIDDLEWARE_LOG_SINCE
-"${compose[@]}" up -d --no-recreate --wait --wait-timeout 60
+up=(up -d --no-recreate --wait --wait-timeout 60)
+if "$isolated" && [[ ${TEVI_DYNAMIC_PORT:-} == 1 ]]; then
+    # D01 may run alongside the standard project on port 8080.
+    "${compose[@]}" -f - "${up[@]}" <<'YAML'
+services:
+  distributor:
+    ports: !override ["127.0.0.1::8080"]
+YAML
+    address=$("${compose[@]}" port distributor 8080)
+    export TEVI_DISTRIBUTOR_URL="http://$address/v1/check"
+else
+    "${compose[@]}" "${up[@]}"
+fi
 ready=true
 
 # A host tunnel may intercept Docker's published port even when the

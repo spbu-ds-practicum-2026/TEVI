@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import time
+from contextlib import contextmanager
 from typing import Any, Optional, Callable
 
 from ...transport import Transport, TransportError
 from .membership_table import Status
 
 log = logging.getLogger(__name__)
+log_events = logging.getLogger("events")
 
 GOSSIP_PATH = "/internal/gossip"
 _STATUSES = {"alive", "suspect", "dead"}
@@ -143,31 +146,40 @@ class GossipService:
     def _snapshot(self) -> list[dict]:
         return [_to_wire(entry) for entry in self._table.snapshot()]
 
-    async def _send_to_node(self, node_id: str, snapshot: list[dict]) -> None:
+    @contextmanager
+    def _exchange(self, target: str):
+        success = False
+        started = self._clock()
         try:
-            resp = await self._transport.post(
-                self._nodes[node_id],
-                GOSSIP_PATH,
-                {"sender": self._self_id, "table": snapshot},
-                timeout_s=self._timeout,
-            )
+            yield
+            success = True
+        finally:
+            ended = self._clock()
+            log_events.info(json.dumps({
+                "event": "gossip_exchange", "source": self._self_id, "ts_ns": ended,
+                "target": target, "started_at_ns": started, "success": success,
+            }))
+
+    async def _send_to_node(self, node_id: str, snapshot: list[dict]) -> None:
+        payload = {"sender": self._self_id, "table": snapshot}
+        try:
+            with self._exchange(node_id):
+                resp = await self._transport.post(
+                    self._nodes[node_id], GOSSIP_PATH, payload, timeout_s=self._timeout,
+                )
+                remote = _normalize(resp.get("table"))
+                if remote:
+                    self._table.merge(remote)
         except TransportError as exc:
-            # неудача gossip НЕ ставит Suspect это зона SWIM
             log.debug("gossip to %s failed: %s", node_id, exc)
-            return
-        remote = _normalize(resp.get("table"))
-        if remote:
-            self._table.merge(remote)
 
     async def _send_to_distributor(self, snapshot: list[dict], version: dict) -> None:
+        payload = {"sender": self._self_id, "table": snapshot, "version": version}
         try:
-            await self._transport.post(
-                self._distributor,
-                GOSSIP_PATH,
-                {"sender": self._self_id, "table": snapshot,
-                 "version": version},
-                timeout_s=self._timeout,
-            )
+            with self._exchange("distributor"):
+                await self._transport.post(
+                    self._distributor, GOSSIP_PATH, payload, timeout_s=self._timeout,
+                )
         except TransportError as exc:
             log.debug("distributor unreachable: %s", exc)
 

@@ -118,7 +118,8 @@ def test_version_and_snapshot_precede_distributor_then_peers(method, offline):
         generation=7, clock_ns=lambda: order.append("clock") or 10,
     )
     asyncio.run(getattr(service, method)())
-    assert order == ["clock", "snapshot", "dist", "distributor finished", NODES["n2"]]
+    assert order == ["clock", "snapshot", "clock", "dist", "distributor finished",
+                     "clock", "clock", NODES["n2"], "clock"]
     table.merge.assert_called_once_with([PEER])
 
 
@@ -153,3 +154,36 @@ def test_period_accounts_for_round_duration_without_backlog(monkeypatch, loop, r
         asyncio.run(getattr(service, loop)())
     assert calls[::2] == ["round"] * 3
     assert calls[1::2] == pytest.approx(expected)
+
+
+def test_exchange_ends_after_merge_and_records_transport_failure(caplog):
+    import json
+    import logging
+
+    now = 10
+    table = Mock(spec=MembershipTable)
+
+    async def post(addr, *args, **kwargs):
+        nonlocal now
+        now += 1
+        if addr == "dist":
+            raise TransportError(addr, "/internal/gossip", "offline")
+        return {"table": [PEER]}
+
+    def merge(rows):
+        nonlocal now
+        now += 5
+
+    table.merge.side_effect = merge
+    table.snapshot.return_value = []
+    service = GossipService(table, Mock(post=post), self_id="n1", nodes=NODES,
+                            distributor_addr="dist", clock_ns=lambda: now)
+    with caplog.at_level(logging.INFO, logger="events"):
+        asyncio.run(service._broadcast(["n2"]))
+    events = [json.loads(r.message) for r in caplog.records if r.name == "events"]
+    assert events == [
+        dict(event="gossip_exchange", source="n1", target="distributor",
+             started_at_ns=10, ts_ns=11, success=False),
+        dict(event="gossip_exchange", source="n1", target="n2",
+             started_at_ns=11, ts_ns=17, success=True),
+    ]
