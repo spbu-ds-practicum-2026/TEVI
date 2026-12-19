@@ -52,8 +52,9 @@ Suspect и узлы, пробывшие в Dead не дольше `T_hold = T + 
 
 ## Тесты
 
-Из каталога узла после установки зависимостей из `requirements.txt` выполните команду.
+Из каталога `services/node` подготовьте окружение и запустите тесты.
 
 ```sh
-python -m pytest -q tests
+../scripts/setup_test_env.sh
+../.venv/bin/python -m pytest -q tests
 ```

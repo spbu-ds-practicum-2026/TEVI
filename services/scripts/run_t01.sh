@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
-python=${PYTHON:-.venv/bin/python}
-"$python" -c 'import httpx'
+source "$(dirname "${BASH_SOURCE[0]}")/test_env.sh"
+cd services
 
 echo '=== T01. Запуск и стабилизация кластера ==='
 docker compose stop
